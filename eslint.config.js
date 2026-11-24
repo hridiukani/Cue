@@ -16,6 +16,10 @@ export default defineConfig(
       '**/coverage/**',
       '**/drizzle/**',
       '**/next-env.d.ts',
+      // Local agent skills and /brag output: not part of Cue (see .git/info/exclude).
+      '.agents/**',
+      '.claude/skills/**',
+      'brag-output/**',
     ],
   },
   js.configs.recommended,

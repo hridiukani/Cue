@@ -5,3 +5,7 @@ dist
 coverage
 drizzle
 CLAUDE.md
+# local agent skills and /brag output (ignored via .git/info/exclude, not part of Cue)
+.agents
+.claude/skills
+brag-output
