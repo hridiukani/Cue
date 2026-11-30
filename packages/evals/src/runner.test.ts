@@ -278,6 +278,76 @@ describe('runCases', () => {
     expect(r?.runs[0]).toMatchObject({ pass: true, firstTokenMs: 300, error: null });
   });
 
+  it('--model-interval spaces the starts of generation calls; latency excludes the wait', async () => {
+    const clock = new Clock();
+    const starts: number[] = [];
+    const llm = new FakeLlm(clock, [{ firstTokenMs: 250 }]);
+    const stream = llm.stream.bind(llm);
+    llm.stream = (req) => {
+      starts.push(clock.t);
+      return stream(req);
+    };
+    const records = await runCases(
+      makeCases(2),
+      { ...OPTS, runsPerCase: 2, concurrency: 2, modelMinIntervalMs: 13_000 },
+      { ...deps(llm, new FakeJudge(), clock), judge: null },
+    );
+    expect(starts).toHaveLength(4);
+    for (let i = 1; i < starts.length; i++) {
+      expect((starts[i] ?? 0) - (starts[i - 1] ?? 0)).toBeGreaterThanOrEqual(13_000);
+    }
+    expect(records.flatMap((r) => r.runs)).toHaveLength(4);
+
+    // Latency, with one worker (a shared fake clock would mix parallel streams): model time only.
+    const clock1 = new Clock();
+    const llm1 = new FakeLlm(clock1, [{ firstTokenMs: 250 }]);
+    const one = await runCases(
+      makeCases(2),
+      { ...OPTS, runsPerCase: 1, concurrency: 1, modelMinIntervalMs: 13_000 },
+      { ...deps(llm1, new FakeJudge(), clock1), judge: null },
+    );
+    expect(clock1.t).toBeGreaterThanOrEqual(13_000); // the second call did wait
+    for (const run of one.flatMap((r) => r.runs)) expect(run.firstTokenMs).toBe(250);
+  });
+
+  it('--model-interval: a 429 holds every generation until its retry-after has passed', async () => {
+    const clock = new Clock();
+    const starts: number[] = [];
+    const llm = new FakeLlm(clock, [
+      { error: new LlmError('rate_limited', 'rl', { status: 429, retryAfterMs: 30_000 }) },
+      {},
+    ]);
+    const stream = llm.stream.bind(llm);
+    llm.stream = (req) => {
+      starts.push(clock.t);
+      return stream(req);
+    };
+    await runCases(
+      makeCases(1),
+      { ...OPTS, runsPerCase: 2, concurrency: 1, modelMinIntervalMs: 1000 },
+      { ...deps(llm, new FakeJudge(), clock), judge: null },
+    );
+    // First call at 0 → 429 (wait 30 s) → its retry, then the second run, both after the pause.
+    expect(starts[0]).toBe(0);
+    expect(starts[1]).toBeGreaterThanOrEqual(30_000);
+    expect(starts[2]).toBeGreaterThanOrEqual((starts[1] ?? 0) + 1000);
+  });
+
+  it('without --model-interval, generations start at once (no pacing)', async () => {
+    const clock = new Clock();
+    const sleeps: number[] = [];
+    const llm = new FakeLlm(clock, [{}]);
+    await runCases(
+      makeCases(2),
+      { ...OPTS, runsPerCase: 1, concurrency: 1 },
+      {
+        ...deps(llm, new FakeJudge(), clock, sleeps),
+        judge: null,
+      },
+    );
+    expect(sleeps).toEqual([]);
+  });
+
   it("passes a model 429's rate-limit header values to onRateLimited", async () => {
     const clock = new Clock();
     const values = ['7', null, null, null, '8000', '120', '7.2s'];

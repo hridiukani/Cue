@@ -64,6 +64,8 @@ Use it to generate several prompt versions back to back on the same day (so thei
 
 One difference from a judged run: in a judged run each worker waits for its line to be graded before generating the next, so the judge's pacing also spaces out generation. With `--no-judge`, generations run back to back at `--concurrency`, which can reach the model's rate limits sooner.
 
+**`--model-interval <s>`** spaces the starts of generation calls by at least that many seconds, through the same kind of gate as the judge's pacing; a 429 also holds every generation until its retry-after has passed. The wait happens before the request is sent, so first-token latency doesn't include it. The value is saved in the run file (`meta.modelIntervalS`), so runs meant to be comparable can be checked for identical settings. gpt-oss-20b on our Groq account allows 8,000 tokens per minute and 1,000 requests per day (2026-11-30, from a 429's headers); at ~1,260 tokens a call, `--model-interval 13` stays under the per-minute limit.
+
 ## Deterministic checks only: `pnpm eval checks`
 
 Generates lines exactly like `pnpm eval` (same prompt, model and settings) but scores them with the deterministic checks only: at most 20 words, one line, no preamble, no placeholders, no banned phrases. A model error fails the line.

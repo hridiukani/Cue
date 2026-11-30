@@ -76,6 +76,8 @@ run options:
   --json <file>           also write the summary as JSON here
   --markdown <file>       append the report as Markdown (e.g. $GITHUB_STEP_SUMMARY)
   --no-db                 don't connect to the database (cases that need it are skipped)
+  --model-interval <s>    at least this many seconds between the starts of generation calls
+                          (default 0: none), to stay under the model's tokens-per-minute limit
   --no-judge              generate and run the deterministic checks only: no judge call at all.
                           Every line is saved "not judged"; grade the file later with pnpm eval rejudge.
 
@@ -147,6 +149,7 @@ async function cmdRun(argv: string[]): Promise<number> {
       markdown: { type: 'string' },
       'no-db': { type: 'boolean', default: false },
       'no-judge': { type: 'boolean', default: false },
+      'model-interval': { type: 'string' },
     },
     strict: true,
   });
@@ -178,6 +181,7 @@ async function cmdRun(argv: string[]): Promise<number> {
   const promptVersion = values['prompt-version'] ?? PROMPT_VERSION;
   const runsPerCase = positiveInt(values.runs, '--runs', 3);
   const concurrency = positiveInt(values.concurrency, '--concurrency', 4);
+  const modelIntervalS = nonNegativeSeconds(values['model-interval'], '--model-interval', 0);
   const judgeConcurrency = positiveInt(values['judge-concurrency'], '--judge-concurrency', 1);
   const minPassRate =
     values['min-pass-rate'] === undefined ? null : Number(values['min-pass-rate']);
@@ -202,7 +206,7 @@ async function cmdRun(argv: string[]): Promise<number> {
   );
   try {
     console.log(
-      `Running ${String(resolved.length)} case(s) × ${String(runsPerCase)} with ${model} (prompt ${promptVersion}), ${judgeModel === null ? 'NOT judged (--no-judge: generation and deterministic checks only)' : `judged by ${judgeModel}`}${skipped.length ? `; skipping ${String(skipped.length)}` : ''}`,
+      `Running ${String(resolved.length)} case(s) × ${String(runsPerCase)} with ${model} (prompt ${promptVersion}), ${judgeModel === null ? 'NOT judged (--no-judge: generation and deterministic checks only)' : `judged by ${judgeModel}`}, concurrency ${String(concurrency)}${modelIntervalS > 0 ? `, one generation every ${String(modelIntervalS)} s` : ''}${skipped.length ? `; skipping ${String(skipped.length)}` : ''}`,
     );
     const total = resolved.length * runsPerCase;
     let done = 0;
@@ -216,6 +220,7 @@ async function cmdRun(argv: string[]): Promise<number> {
         concurrency,
         judgeConcurrency,
         judgeMinIntervalMs: judgeOpts.intervalMs,
+        modelMinIntervalMs: modelIntervalS * 1000,
         maxWaitMs: judgeOpts.maxWaitMs,
       },
       {
@@ -264,6 +269,7 @@ async function cmdRun(argv: string[]): Promise<number> {
         promptVersion,
         runsPerCase,
         concurrency,
+        ...(modelIntervalS > 0 ? { modelIntervalS } : {}),
         casesFile: { path: path.relative(REPO_ROOT, CASES_FILE).replace(/\\/g, '/'), sha256: sha },
         selection: { smoke: values.smoke, caseIds: values.case ?? null, categories },
         skipped,

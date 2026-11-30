@@ -34,6 +34,8 @@ export interface RunMeta {
   promptVersion: string;
   runsPerCase: number;
   concurrency: number;
+  /** --model-interval: seconds between generation starts (missing = no pacing). */
+  modelIntervalS?: number;
   casesFile: { path: string; sha256: string };
   selection: { smoke: boolean; caseIds: string[] | null; categories: string[] | null };
   skipped: { caseId: string; reason: string }[];

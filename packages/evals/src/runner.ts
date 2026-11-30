@@ -50,6 +50,13 @@ export interface RunnerOptions {
   judgeConcurrency?: number;
   /** Minimum time between the starts of two judge calls (default 0: no pacing). */
   judgeMinIntervalMs?: number;
+  /**
+   * Minimum time between the starts of two generation calls (default 0: no
+   * pacing), through the same kind of gate as the judge. Keeps a run under the
+   * model's tokens-per-minute limit instead of retrying into it. The wait comes
+   * before the request is sent, so first-token latency doesn't include it.
+   */
+  modelMinIntervalMs?: number;
   totalTimeoutMs?: number;
   /** Rate-limit retries per request (default 8). Evals can afford to wait. */
   maxRetries?: number;
@@ -196,6 +203,8 @@ export async function generate(
   rc: ResolvedCase,
   opts: GenerateOptions,
   deps: GenerateDeps,
+  /** Paces the starts of generation calls (--model-interval); none = start at once. */
+  gate?: JudgeGate,
 ): Promise<Generation> {
   const { messages } = buildSuggestionMessages({
     playbook: rc.playbook,
@@ -208,8 +217,9 @@ export async function generate(
     let usage: TokenUsage | null = null;
     let raw = '';
     let firstTokenMs: number | null = null;
-    const sentAt = deps.now();
-    try {
+    const attemptOnce = async (): Promise<Generation> => {
+      // Taken after any pacing wait: latency is model time only.
+      const sentAt = deps.now();
       for await (const delta of deps.llm.stream(
         {
           model: opts.model,
@@ -227,6 +237,9 @@ export async function generate(
         if (raw.length > MAX_RAW_CHARS) break;
       }
       return { raw, firstTokenMs, usage, error: null };
+    };
+    try {
+      return await (gate ? gate.run(attemptOnce) : attemptOnce());
     } catch (err) {
       const wait = retryDelay(err);
       if (wait !== null && attempt < maxRetries) {
@@ -235,6 +248,7 @@ export async function generate(
         const values = err instanceof LlmError ? err.opts.rateLimitValues : undefined;
         deps.onRateLimited?.('model', ms, null, gaveUp, values);
         if (!gaveUp) {
+          gate?.pause(ms); // like the judge: no generation starts until the retry-after has passed
           await deps.sleep(ms);
           continue;
         }
@@ -330,8 +344,9 @@ async function runOnce(
   opts: RunnerOptions,
   deps: RunnerDeps,
   gate: JudgeGate,
+  modelGate: JudgeGate | undefined,
 ): Promise<RunRecord> {
-  const gen = await generate(rc, opts, deps);
+  const gen = await generate(rc, opts, deps, modelGate);
   const checks = gen.error ? null : runDeterministicChecks(gen.raw, rc.case.rubric.bannedPhrases);
   const judge = deps.judge;
   const notJudged = judge === null && checks !== null && checks.shown !== '';
@@ -400,6 +415,11 @@ export async function runCases(
     for (let index = 0; index < cases.length; index++) tasks.push({ index, attempt });
   }
   const gate = new JudgeGate(opts.judgeConcurrency ?? 1, opts.judgeMinIntervalMs ?? 0, deps);
+  // Generation pacing: workers already cap concurrency, so the gate only spaces starts.
+  const modelGate =
+    (opts.modelMinIntervalMs ?? 0) > 0
+      ? new JudgeGate(opts.concurrency, opts.modelMinIntervalMs ?? 0, deps)
+      : undefined;
   let next = 0;
   const worker = async () => {
     for (;;) {
@@ -408,7 +428,7 @@ export async function runCases(
       const rc = cases[task.index];
       const record = records[task.index];
       if (!rc || !record) return;
-      const run = await runOnce(rc, task.attempt, opts, deps, gate);
+      const run = await runOnce(rc, task.attempt, opts, deps, gate, modelGate);
       record.runs.push(run);
       deps.onRunDone?.(rc.case.id, run);
     }
