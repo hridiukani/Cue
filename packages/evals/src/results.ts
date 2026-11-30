@@ -28,7 +28,8 @@ export interface RunMeta {
   createdAt: string;
   git: { commit: string | null; dirty: boolean | null };
   model: string;
-  judgeModel: string;
+  /** null = generated with `pnpm eval --no-judge`: nothing graded yet. */
+  judgeModel: string | null;
   judgeVersion: string;
   promptVersion: string;
   runsPerCase: number;
@@ -87,7 +88,7 @@ const RunFileSchema = z
         createdAt: z.string(),
         git: z.object({ commit: z.string().nullable(), dirty: z.boolean().nullable() }),
         model: z.string(),
-        judgeModel: z.string(),
+        judgeModel: z.string().nullable(),
         judgeVersion: z.string(),
         promptVersion: z.string(),
         runsPerCase: z.number().int().positive(),

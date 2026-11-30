@@ -19,7 +19,7 @@ import {
 } from './judge';
 import type { ResolvedCase } from './resolve';
 import { productionWouldSkip } from './production-skip';
-import { scoreRun } from './scoring';
+import { NOT_JUDGED, scoreRun } from './scoring';
 import type { CaseRecord, RunRecord } from './summary';
 
 /**
@@ -148,7 +148,8 @@ export class JudgeGate {
 
 export interface RunnerDeps {
   llm: LlmClient;
-  judge: JudgeClient;
+  /** null = generate only (`pnpm eval --no-judge`): no judge call is made, lines stay ungraded. */
+  judge: JudgeClient | null;
   /** Monotonic ms (performance.now() in the CLI). */
   now: () => number;
   sleep: (ms: number) => Promise<void>;
@@ -329,21 +330,24 @@ async function runOnce(
 ): Promise<RunRecord> {
   const gen = await generate(rc, opts, deps);
   const checks = gen.error ? null : runDeterministicChecks(gen.raw, rc.case.rubric.bannedPhrases);
+  const judge = deps.judge;
+  const notJudged = judge === null && checks !== null && checks.shown !== '';
   const graded =
-    checks && checks.shown !== ''
+    judge && checks && checks.shown !== ''
       ? await gradeLine(rc, checks.shown, {
-          judge: deps.judge,
+          judge,
           gate,
           maxRetries: opts.maxRetries,
           maxWaitMs: opts.maxWaitMs,
           onRateLimited: deps.onRateLimited,
         })
       : null;
+  const judgeError = notJudged ? NOT_JUDGED : (graded?.error ?? null);
   const score = scoreRun({
     checks,
     verdict: graded?.verdict ?? null,
     error: gen.error,
-    judgeError: graded?.error ?? null,
+    judgeError,
   });
   return {
     attempt,
@@ -352,7 +356,7 @@ async function runOnce(
     words: checks?.words ?? 0,
     checks: checks?.checks ?? [],
     verdict: graded?.verdict ?? null,
-    judgeError: graded?.error ?? null,
+    judgeError,
     error: gen.error,
     pass: score.pass,
     score: score.score,

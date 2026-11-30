@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fakeCase, fakeRunFile } from './fixtures.test-helpers';
 import { COLOR, formatRun } from './report';
 import { gitInfo, listRunFiles, loadRun, resolveRunRef, runFileName, saveRun } from './results';
+import { NOT_JUDGED } from './scoring';
 
 let dir: string;
 beforeEach(async () => {
@@ -115,6 +116,29 @@ describe('formatRun', () => {
     const loaded = await loadRun(await saveRun(dir, stale));
     expect(loaded.summary).toMatchObject({ passRate: 1, graded: 1, ungraded: 1, errors: 1 });
     expect(loaded.cases[0]?.summary).toMatchObject({ passRate: 1, ungraded: 1 });
+  });
+
+  it('saves and reloads a --no-judge run: no judge model, every line ungraded "not judged"', async () => {
+    const c = fakeCase('a', 0, 2);
+    for (const r of c.runs) {
+      Object.assign(r, {
+        verdict: null,
+        judgeError: NOT_JUDGED,
+        judgeUsage: null,
+        score: null,
+        pass: false,
+        reasons: [`ungraded: ${NOT_JUDGED}`],
+      });
+    }
+    const run = fakeRunFile([c], { judgeModel: null });
+    const loaded = await loadRun(await saveRun(dir, run));
+    expect(loaded.meta.judgeModel).toBeNull();
+    expect(loaded.meta.judgeSettings).toBeUndefined();
+    expect(loaded.summary).toMatchObject({ runs: 2, graded: 0, ungraded: 2, passRate: null });
+    expect(loaded.summary.costPer1000Usd).not.toBeNull(); // generation cost is still measured
+    const text = formatRun(loaded);
+    expect(text).toContain('judge none');
+    expect(text).toContain('Not judged: generated with --no-judge');
   });
 
   it('colours only when asked', () => {

@@ -201,7 +201,7 @@ function countWouldSkip(cases: readonly CaseRecord[]): number | null {
 
 export function summarizeRun(
   cases: readonly CaseRecord[],
-  models: { model: string; judgeModel: string },
+  models: { model: string; judgeModel: string | null },
 ): RunSummary {
   const all = cases.flatMap((c) => c.runs);
   const graded = all.filter((r) => !isUngraded(r));
@@ -218,9 +218,11 @@ export function summarizeRun(
   const costs = all
     .map((r) => costUsd(models.model, r.usage))
     .filter((c): c is number => c !== null);
-  const judgeCosts = all
-    .filter((r) => r.judgeUsage !== null)
-    .map((r) => costUsd(models.judgeModel, r.judgeUsage));
+  const judgeModel = models.judgeModel;
+  const judgeCosts =
+    judgeModel === null
+      ? []
+      : all.filter((r) => r.judgeUsage !== null).map((r) => costUsd(judgeModel, r.judgeUsage));
 
   const byCategory: RunSummary['byCategory'] = {};
   for (const c of cases) {

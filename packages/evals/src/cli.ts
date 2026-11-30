@@ -76,6 +76,8 @@ run options:
   --json <file>           also write the summary as JSON here
   --markdown <file>       append the report as Markdown (e.g. $GITHUB_STEP_SUMMARY)
   --no-db                 don't connect to the database (cases that need it are skipped)
+  --no-judge              generate and run the deterministic checks only: no judge call at all.
+                          Every line is saved "not judged"; grade the file later with pnpm eval rejudge.
 
 checks options (no judge, so no judge quota; nothing saved to results/):
   --model, --prompt-version, --runs, --smoke, --case, --category, --no-db   as for run
@@ -144,9 +146,27 @@ async function cmdRun(argv: string[]): Promise<number> {
       json: { type: 'string' },
       markdown: { type: 'string' },
       'no-db': { type: 'boolean', default: false },
+      'no-judge': { type: 'boolean', default: false },
     },
     strict: true,
   });
+  const noJudge = values['no-judge'];
+  if (noJudge) {
+    const judgeOnly = [
+      'judge-model',
+      'judge-concurrency',
+      'judge-effort',
+      'judge-max-tokens',
+      'judge-interval',
+      'min-pass-rate',
+    ] as const;
+    const given = judgeOnly.filter((k) => values[k] !== undefined);
+    if (given.length > 0) {
+      throw new Error(
+        `--no-judge makes no judge calls, so ${given.map((k) => `--${k}`).join(', ')} can't apply. The judge is chosen later, in pnpm eval rejudge.`,
+      );
+    }
+  }
   const judgeOpts = judgeFlags(values, {
     settings: JUDGE_PINNED.settings,
     intervalS: JUDGE_PINNED.intervalS,
@@ -154,7 +174,7 @@ async function cmdRun(argv: string[]): Promise<number> {
   });
   const config = loadEvalConfig();
   const model = values.model ?? config.defaultModel;
-  const judgeModel = values['judge-model'] ?? config.judgeModel;
+  const judgeModel = noJudge ? null : (values['judge-model'] ?? config.judgeModel);
   const promptVersion = values['prompt-version'] ?? PROMPT_VERSION;
   const runsPerCase = positiveInt(values.runs, '--runs', 3);
   const concurrency = positiveInt(values.concurrency, '--concurrency', 4);
@@ -182,7 +202,7 @@ async function cmdRun(argv: string[]): Promise<number> {
   );
   try {
     console.log(
-      `Running ${String(resolved.length)} case(s) × ${String(runsPerCase)} with ${model} (prompt ${promptVersion}), judged by ${judgeModel}${skipped.length ? `; skipping ${String(skipped.length)}` : ''}`,
+      `Running ${String(resolved.length)} case(s) × ${String(runsPerCase)} with ${model} (prompt ${promptVersion}), ${judgeModel === null ? 'NOT judged (--no-judge: generation and deterministic checks only)' : `judged by ${judgeModel}`}${skipped.length ? `; skipping ${String(skipped.length)}` : ''}`,
     );
     const total = resolved.length * runsPerCase;
     let done = 0;
@@ -200,19 +220,32 @@ async function cmdRun(argv: string[]): Promise<number> {
       },
       {
         llm: new GroqClient({ apiKey: config.groqApiKey, baseUrl: config.groqBaseUrl }),
-        judge: new GroqJudgeClient(judgeModel, {
-          apiKey: config.groqApiKey,
-          baseUrl: config.groqBaseUrl,
-          settings: judgeOpts.settings,
-        }),
+        judge:
+          judgeModel === null
+            ? null
+            : new GroqJudgeClient(judgeModel, {
+                apiKey: config.groqApiKey,
+                baseUrl: config.groqBaseUrl,
+                settings: judgeOpts.settings,
+              }),
         now: () => performance.now(),
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
         timeout: (ms) => AbortSignal.timeout(ms),
         onRateLimited: rateLimitProgress(rateLimits),
         onRunDone: (_id, run) => {
           done++;
-          // E = model error, U = ungraded (the judge failed), F = graded fail.
-          process.stdout.write(run.error ? 'E' : isUngraded(run) ? 'U' : run.pass ? '.' : 'F');
+          // E = model error, U = ungraded (the judge failed), F = graded fail, g = generated (--no-judge).
+          process.stdout.write(
+            run.error
+              ? 'E'
+              : judgeModel === null
+                ? 'g'
+                : isUngraded(run)
+                  ? 'U'
+                  : run.pass
+                    ? '.'
+                    : 'F',
+          );
           if (done % 60 === 0 || done === total)
             process.stdout.write(` ${String(done)}/${String(total)}\n`);
         },
@@ -235,7 +268,7 @@ async function cmdRun(argv: string[]): Promise<number> {
         selection: { smoke: values.smoke, caseIds: values.case ?? null, categories },
         skipped,
         pricing: { ...PRICING_SOURCE },
-        judgeSettings: judgeOpts.settings,
+        ...(judgeModel === null ? {} : { judgeSettings: judgeOpts.settings }),
         rateLimits,
       },
       summary: summarizeRun(records, { model, judgeModel }),
@@ -260,6 +293,15 @@ async function cmdRun(argv: string[]): Promise<number> {
       await appendFile(
         markdownOut,
         `### Suggestion eval\n\n\`\`\`text\n${formatRun(run)}\n\`\`\`\n`,
+      );
+    }
+    if (judgeModel === null) {
+      // Nothing is graded yet, so the ungraded limit can't apply; generation errors still fail the run.
+      const failed = records.flatMap((r) => r.runs).filter((r) => r.error !== null).length;
+      return reportProblems(
+        failed > 0
+          ? [`${String(failed)} generation(s) failed: see the E marks and the errors above.`]
+          : [],
       );
     }
     return reportProblems(
@@ -525,6 +567,12 @@ async function cmdRejudge(argv: string[]): Promise<number> {
     ref.endsWith('.json') ? path.resolve(config.invocationDir, ref) : ref,
   );
   const source = await loadRun(sourceFile);
+  const sourceJudge = source.meta.judgeModel;
+  if (sourceJudge === null) {
+    throw new Error(
+      `${path.basename(sourceFile)} was generated with --no-judge, so it has no judge yet. Grading it needs a judge to be chosen explicitly, which rejudge doesn't support yet.`,
+    );
+  }
   const pending = source.cases.flatMap((c) => c.runs).filter((r) => isUngraded(r)).length;
   console.log(
     `${path.basename(sourceFile)}: ${String(pending)} of ${String(source.summary.runs)} runs ungraded (model ${source.meta.model}, prompt ${source.meta.promptVersion}).`,
@@ -534,7 +582,7 @@ async function cmdRejudge(argv: string[]): Promise<number> {
     return 0;
   }
   console.log(
-    `Re-grading them from the saved lines with ${source.meta.judgeModel} at ${judgeSettingsKey(judgeOpts.settings)} (effort/max tokens), one call every ${String(judgeOpts.intervalMs / 1000)} s, waiting out retry-after up to ${String(judgeOpts.maxWaitMs / 1000)} s.`,
+    `Re-grading them from the saved lines with ${sourceJudge} at ${judgeSettingsKey(judgeOpts.settings)} (effort/max tokens), one call every ${String(judgeOpts.intervalMs / 1000)} s, waiting out retry-after up to ${String(judgeOpts.maxWaitMs / 1000)} s.`,
   );
 
   const { cases } = await readCases();
@@ -563,7 +611,7 @@ async function cmdRejudge(argv: string[]): Promise<number> {
         }
       },
       {
-        judge: new GroqJudgeClient(source.meta.judgeModel, {
+        judge: new GroqJudgeClient(sourceJudge, {
           apiKey: config.groqApiKey,
           baseUrl: config.groqBaseUrl,
           settings: judgeOpts.settings,

@@ -20,6 +20,7 @@ pnpm eval --model openai/gpt-oss-20b --prompt-version suggest-v1
 pnpm eval --smoke --runs 3                  # the judged smoke subset (manual CI workflow)
 pnpm eval checks --smoke --runs 3           # deterministic checks only, no judge (CI on every PR)
 pnpm eval --category price_objection --runs 5
+pnpm eval --no-judge --prompt-version suggest-v3  # generate + deterministic checks only, saved for a later rejudge
 pnpm eval rejudge latest                    # grade the ungraded lines of a saved run (no regeneration)
 pnpm eval compare previous latest           # diff two saved runs, regressions first
 pnpm eval candidates                        # propose new moments from your imported calls
@@ -47,8 +48,21 @@ You need `GROQ_API_KEY` in `.env`. Cases from datasets without a license also ne
 | `F`  | graded fail                           |
 | `U`  | ungraded (the judge failed)           |
 | `E`  | model error                           |
+| `g`  | generated, not judged (`--no-judge`)  |
 | `w`  | waiting out a rate limit              |
 | `!`  | gave up waiting; the rest go ungraded |
+
+## Generate now, judge later: `pnpm eval --no-judge`
+
+`--no-judge` runs the normal `pnpm eval`, with the same cases, model, prompt, sampling and concurrency, but never creates a judge client, so it makes no judge calls and spends no judge quota. Unlike `pnpm eval checks`, it saves a normal run file in `results/`:
+
+- `meta.judgeModel` is `null` and there are no judge settings;
+- every line keeps its output, deterministic checks, first-token latency and token usage, and is marked ungraded with the reason `not judged (generated with --no-judge)`;
+- the report says "Not judged", and only generation errors fail the command.
+
+Use it to generate several prompt versions back to back on the same day (so their latency is comparable), then grade all of them later with one judge and identical settings. Judge flags (`--judge-model`, `--judge-*`, `--min-pass-rate`) are refused with `--no-judge`.
+
+One difference from a judged run: in a judged run each worker waits for its line to be graded before generating the next, so the judge's pacing also spaces out generation. With `--no-judge`, generations run back to back at `--concurrency`, which can reach the model's rate limits sooner.
 
 ## Deterministic checks only: `pnpm eval checks`
 

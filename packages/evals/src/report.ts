@@ -62,8 +62,15 @@ export function formatRun(run: RunFile, style: Style = PLAIN): string {
   const lines: string[] = [];
   lines.push(style.bold(`Eval run ${meta.createdAt}`));
   lines.push(
-    `model ${meta.model} · prompt ${meta.promptVersion} · judge ${meta.judgeModel} (${meta.judgeVersion}) · N=${String(meta.runsPerCase)} · ${commit}`,
+    `model ${meta.model} · prompt ${meta.promptVersion} · judge ${meta.judgeModel ?? 'none'} (${meta.judgeVersion}) · N=${String(meta.runsPerCase)} · ${commit}`,
   );
+  if (meta.judgeModel === null) {
+    lines.push(
+      style.yellow(
+        'Not judged: generated with --no-judge (lines and deterministic checks only). Pass rate and scores come after pnpm eval rejudge.',
+      ),
+    );
+  }
   if (meta.rejudge) {
     const rj = meta.rejudge;
     lines.push(

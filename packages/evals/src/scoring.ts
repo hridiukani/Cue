@@ -28,6 +28,13 @@ export interface RunScore {
   reasons: string[];
 }
 
+/**
+ * The judge error recorded on every line of a `pnpm eval --no-judge` run: the
+ * line was generated and checked but never sent to a judge. It stays ungraded,
+ * so `pnpm eval rejudge` grades it later, with whichever judge is chosen then.
+ */
+export const NOT_JUDGED = 'not judged (generated with --no-judge)';
+
 export function scoreRun(input: {
   checks: DeterministicResult | null;
   verdict: JudgeVerdict | null;

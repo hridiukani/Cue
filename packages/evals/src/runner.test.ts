@@ -18,7 +18,7 @@ import {
   type RunnerDeps,
   Semaphore,
 } from './runner';
-import { isUngraded } from './scoring';
+import { isUngraded, NOT_JUDGED } from './scoring';
 
 /** Fake time: the fake model moves it forward as it "streams". */
 class Clock {
@@ -157,6 +157,74 @@ describe('runCases', () => {
       judgeUsage: { promptTokens: 900, completionTokens: 90, reasoningTokens: 50 },
     });
     expect(judge.calls).toBe(6);
+  });
+
+  it('generates without a judge (--no-judge): same lines, latency and cost, every line "not judged"', async () => {
+    const clock = new Clock();
+    const llm = new FakeLlm(clock, [{ firstTokenMs: 250 }]);
+    const records = await runCases(
+      makeCases(2),
+      { ...OPTS, concurrency: 1 },
+      {
+        ...deps(llm, new FakeJudge(), clock),
+        judge: null,
+      },
+    );
+    expect(llm.requests).toHaveLength(6);
+    const runs = records.flatMap((r) => r.runs);
+    expect(runs).toHaveLength(6);
+    for (const run of runs) {
+      expect(run).toMatchObject({
+        raw: 'Ask what it costs today.',
+        shown: 'Ask what it costs today.',
+        verdict: null,
+        judgeError: NOT_JUDGED,
+        judgeUsage: null,
+        judgeSettings: null,
+        firstTokenMs: 250,
+        usage: { promptTokens: 400, completionTokens: 60, reasoningTokens: 30 },
+        pass: false,
+        score: null,
+      });
+      expect(run.checks.length).toBeGreaterThan(0); // deterministic checks still run
+      expect(isUngraded(run)).toBe(true); // so pnpm eval rejudge picks it up later
+    }
+  });
+
+  it('--no-judge sends the model exactly the same request as a judged run', async () => {
+    const judgedClock = new Clock();
+    const judged = new FakeLlm(judgedClock, [{}]);
+    await runCases(
+      makeCases(1),
+      { ...OPTS, runsPerCase: 1 },
+      deps(judged, new FakeJudge(), judgedClock),
+    );
+    const bareClock = new Clock();
+    const bare = new FakeLlm(bareClock, [{}]);
+    await runCases(
+      makeCases(1),
+      { ...OPTS, runsPerCase: 1 },
+      {
+        ...deps(bare, new FakeJudge(), bareClock),
+        judge: null,
+      },
+    );
+    const strip = (r: LlmRequest | undefined) => ({ ...r, onUsage: undefined });
+    expect(strip(bare.requests[0])).toEqual(strip(judged.requests[0]));
+  });
+
+  it('--no-judge leaves an empty answer as a scored failure, not "not judged"', async () => {
+    const clock = new Clock();
+    const llm = new FakeLlm(clock, [{ deltas: [''] }]);
+    const records = await runCases(
+      makeCases(1),
+      { ...OPTS, runsPerCase: 1 },
+      {
+        ...deps(llm, new FakeJudge(), clock),
+        judge: null,
+      },
+    );
+    expect(records[0]?.runs[0]).toMatchObject({ judgeError: null, score: 1, pass: false });
   });
 
   it('sends exactly what production sends: same prompt, sampling and reasoning settings', async () => {
