@@ -162,6 +162,8 @@ export interface RunnerDeps {
     waitMs: number,
     info: RateLimitInfo | null,
     gaveUp: boolean,
+    /** Model 429s only: the values of @cue/suggest's RATE_LIMIT_HEADERS, in that order. */
+    headerValues?: readonly (string | null)[],
   ) => void;
 }
 
@@ -230,7 +232,8 @@ export async function generate(
       if (wait !== null && attempt < maxRetries) {
         const ms = backoffMs(attempt, wait);
         const gaveUp = ms > maxWait;
-        deps.onRateLimited?.('model', ms, null, gaveUp);
+        const values = err instanceof LlmError ? err.opts.rateLimitValues : undefined;
+        deps.onRateLimited?.('model', ms, null, gaveUp, values);
         if (!gaveUp) {
           await deps.sleep(ms);
           continue;

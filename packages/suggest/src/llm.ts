@@ -31,11 +31,30 @@ export interface TokenUsage {
 
 export type LlmErrorKind = 'rate_limited' | 'http' | 'network' | 'bad_response' | 'aborted';
 
+/**
+ * The rate-limit headers a 429 carries, in this order. A 429's LlmError keeps
+ * their values (null when absent) in `opts.rateLimitValues`, so a caller can
+ * tell a per-minute limit from a per-day one. Values only: never a secret.
+ */
+export const RATE_LIMIT_HEADERS = [
+  'retry-after',
+  'x-ratelimit-limit-requests',
+  'x-ratelimit-remaining-requests',
+  'x-ratelimit-reset-requests',
+  'x-ratelimit-limit-tokens',
+  'x-ratelimit-remaining-tokens',
+  'x-ratelimit-reset-tokens',
+] as const;
+
 export class LlmError extends Error {
   constructor(
     readonly kind: LlmErrorKind,
     message: string,
-    readonly opts: { status?: number; retryAfterMs?: number } = {},
+    readonly opts: {
+      status?: number;
+      retryAfterMs?: number;
+      rateLimitValues?: readonly (string | null)[];
+    } = {},
   ) {
     super(message);
     this.name = 'LlmError';
@@ -121,6 +140,7 @@ export class GroqClient implements LlmClient {
           status: 429,
           retryAfterMs:
             Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : DEFAULT_RETRY_AFTER_MS,
+          rateLimitValues: RATE_LIMIT_HEADERS.map((h) => res.headers.get(h)),
         });
       }
       // Include the provider's own message (e.g. "model ... does not exist") so logs say why.

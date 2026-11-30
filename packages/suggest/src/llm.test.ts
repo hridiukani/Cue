@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GroqClient, LlmError, type LlmRequest } from './llm';
+import { GroqClient, LlmError, type LlmRequest, RATE_LIMIT_HEADERS } from './llm';
 
 const REQ: LlmRequest = {
   model: 'llama-3.1-8b-instant',
@@ -167,6 +167,29 @@ describe('GroqClient', () => {
     await expect(collect(client)).rejects.toMatchObject({
       kind: 'rate_limited',
       opts: { status: 429, retryAfterMs: 2000 },
+    });
+  });
+
+  it('keeps the values of the rate-limit headers on a 429, in RATE_LIMIT_HEADERS order', async () => {
+    const client = new GroqClient({
+      apiKey: 'k',
+      baseUrl: 'http://x',
+      fetch: () =>
+        Promise.resolve(
+          new Response('slow down', {
+            status: 429,
+            headers: {
+              'retry-after': '7',
+              'x-ratelimit-limit-tokens': '8000',
+              'x-ratelimit-remaining-tokens': '120',
+              'x-ratelimit-reset-tokens': '7.2s',
+            },
+          }),
+        ),
+    });
+    expect(RATE_LIMIT_HEADERS[0]).toBe('retry-after');
+    await expect(collect(client)).rejects.toMatchObject({
+      opts: { rateLimitValues: ['7', null, null, null, '8000', '120', '7.2s'] },
     });
   });
 

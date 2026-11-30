@@ -278,6 +278,34 @@ describe('runCases', () => {
     expect(r?.runs[0]).toMatchObject({ pass: true, firstTokenMs: 300, error: null });
   });
 
+  it("passes a model 429's rate-limit header values to onRateLimited", async () => {
+    const clock = new Clock();
+    const values = ['7', null, null, null, '8000', '120', '7.2s'];
+    const llm = new FakeLlm(clock, [
+      {
+        error: new LlmError('rate_limited', 'rl', {
+          status: 429,
+          retryAfterMs: 7000,
+          rateLimitValues: values,
+        }),
+      },
+      {},
+    ]);
+    const seen: unknown[][] = [];
+    await runCases(
+      makeCases(1),
+      { ...OPTS, runsPerCase: 1 },
+      {
+        ...deps(llm, new FakeJudge(), clock),
+        judge: null,
+        onRateLimited: (...args) => {
+          seen.push(args);
+        },
+      },
+    );
+    expect(seen).toEqual([['model', 7000, null, false, values]]);
+  });
+
   it('records a non-retryable model error as a failed run without asking the judge', async () => {
     const clock = new Clock();
     const judge = new FakeJudge();
