@@ -533,7 +533,7 @@ function judgeFlags(
 /** Progress marks: 'w' = waiting out a retry-after, '!' = gave up waiting (the rest go ungraded). */
 function rateLimitProgress(stats: RateLimitStats): RunnerDeps['onRateLimited'] {
   let modelValuesLogged = false;
-  return (who, ms, info, gaveUp, headerValues) => {
+  return (who, ms, info, gaveUp, headerValues, message) => {
     recordRateLimit(stats, who, info, gaveUp);
     process.stdout.write(gaveUp ? '!' : 'w');
     // Once per run: the first model 429's header values (no names, no secrets), so the
@@ -541,7 +541,7 @@ function rateLimitProgress(stats: RateLimitStats): RunnerDeps['onRateLimited'] {
     if (who === 'model' && headerValues && !modelValuesLogged) {
       modelValuesLogged = true;
       process.stdout.write(
-        `\n[first model 429] wait ${String(Math.round(ms / 1000))} s; values: ${headerValues.map((v) => v ?? '-').join(' | ')}\n`,
+        `\n[first model 429] wait ${String(Math.round(ms / 1000))} s; values: ${headerValues.map((v) => v ?? '-').join(' | ')}${message ? `; message: ${message}` : ''}\n`,
       );
     }
   };

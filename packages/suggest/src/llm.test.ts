@@ -170,6 +170,27 @@ describe('GroqClient', () => {
     });
   });
 
+  it("keeps a 429's message without the organization id", async () => {
+    const body = JSON.stringify({
+      error: {
+        message:
+          'Rate limit reached for model `openai/gpt-oss-20b` in organization `org_01abcDEF` service tier `on_demand` on tokens per day (TPD): Limit 200000, Used 199500, Requested 1260.',
+        type: 'tokens',
+      },
+    });
+    const client = new GroqClient({
+      apiKey: 'k',
+      baseUrl: 'http://x',
+      fetch: () => Promise.resolve(new Response(body, { status: 429 })),
+    });
+    const err: unknown = await collect(client).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LlmError);
+    const message = (err as LlmError).opts.rateLimitMessage ?? '';
+    expect(message).toContain('tokens per day (TPD): Limit 200000, Used 199500');
+    expect(message).toContain('org_…');
+    expect(message).not.toContain('org_01abcDEF');
+  });
+
   it('keeps the values of the rate-limit headers on a 429, in RATE_LIMIT_HEADERS order', async () => {
     const client = new GroqClient({
       apiKey: 'k',

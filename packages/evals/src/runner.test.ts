@@ -357,6 +357,7 @@ describe('runCases', () => {
           status: 429,
           retryAfterMs: 7000,
           rateLimitValues: values,
+          rateLimitMessage: 'tokens per day (TPD): Limit 200000',
         }),
       },
       {},
@@ -373,7 +374,9 @@ describe('runCases', () => {
         },
       },
     );
-    expect(seen).toEqual([['model', 7000, null, false, values]]);
+    expect(seen).toEqual([
+      ['model', 7000, null, false, values, 'tokens per day (TPD): Limit 200000'],
+    ]);
   });
 
   it('records a non-retryable model error as a failed run without asking the judge', async () => {

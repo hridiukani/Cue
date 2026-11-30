@@ -54,6 +54,8 @@ export class LlmError extends Error {
       status?: number;
       retryAfterMs?: number;
       rateLimitValues?: readonly (string | null)[];
+      /** A 429's own message (it names a per-day token limit, which has no header), org id removed. */
+      rateLimitMessage?: string | null;
     } = {},
   ) {
     super(message);
@@ -141,6 +143,7 @@ export class GroqClient implements LlmClient {
           retryAfterMs:
             Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : DEFAULT_RETRY_AFTER_MS,
           rateLimitValues: RATE_LIMIT_HEADERS.map((h) => res.headers.get(h)),
+          rateLimitMessage: await rateLimitMessage(res),
         });
       }
       // Include the provider's own message (e.g. "model ... does not exist") so logs say why.
@@ -210,6 +213,18 @@ function parseChunk(data: string): { delta: string | null; usage: TokenUsage | n
 }
 
 /** ": <message>" from an OpenAI-style error body, or '' if there isn't a readable one. */
+/** A 429's message, with the organization id removed (it identifies the account). */
+async function rateLimitMessage(res: Response): Promise<string | null> {
+  try {
+    const parsed = StreamErrorSchema.safeParse(JSON.parse(await res.text()));
+    return parsed.success
+      ? parsed.data.error.message.replace(/\borg_[A-Za-z0-9]+/g, 'org_…').slice(0, 400)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 async function providerMessage(res: Response): Promise<string> {
   try {
     const parsed = StreamErrorSchema.safeParse(JSON.parse(await res.text()));

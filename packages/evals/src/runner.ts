@@ -171,6 +171,8 @@ export interface RunnerDeps {
     gaveUp: boolean,
     /** Model 429s only: the values of @cue/suggest's RATE_LIMIT_HEADERS, in that order. */
     headerValues?: readonly (string | null)[],
+    /** Model 429s only: the provider's message, org id removed. */
+    message?: string | null,
   ) => void;
 }
 
@@ -246,7 +248,8 @@ export async function generate(
         const ms = backoffMs(attempt, wait);
         const gaveUp = ms > maxWait;
         const values = err instanceof LlmError ? err.opts.rateLimitValues : undefined;
-        deps.onRateLimited?.('model', ms, null, gaveUp, values);
+        const message = err instanceof LlmError ? err.opts.rateLimitMessage : undefined;
+        deps.onRateLimited?.('model', ms, null, gaveUp, values, message);
         if (!gaveUp) {
           gate?.pause(ms); // like the judge: no generation starts until the retry-after has passed
           await deps.sleep(ms);
