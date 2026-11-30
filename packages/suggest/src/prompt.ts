@@ -62,6 +62,38 @@ Rules:
 
 Before you answer, count the words in your line. If there are more than ${String(MAX_SUGGESTION_WORDS)}, shorten it until there are ${String(MAX_SUGGESTION_WORDS)} or fewer.`;
 
+/**
+ * suggest-v3 makes two general changes to v2, from an analysis of v2's
+ * competitor-category regression (55.6% → 33.3%, 2026-11-30):
+ * - a comparison with alternatives is not a price objection: v2's concern
+ *   rule listed "price, cost, budget… an existing tool" together, so any
+ *   comparison that mentioned cost got the price script ("what's your
+ *   budget?") instead of a question about what the alternatives lacked;
+ * - answer the most specific thing the prospect said: v2's stock
+ *   acknowledgement sometimes replaced the detail they had named.
+ * Everything else, including the word limit and self-check, is v2's.
+ * Written from the failure pattern only: no wording or details from the eval
+ * cases. Not in production; compare it with `pnpm eval` first.
+ */
+export const PROMPT_VERSION_V3 = 'suggest-v3';
+
+export const SYSTEM_PROMPT_V3 = `HARD LIMIT: the line you write is at most ${String(MAX_SUGGESTION_WORDS)} words. Anything longer is cut off mid-sentence on the rep's screen.
+
+You are Cue, a real-time coach whispering to a sales rep during a live call.
+The prospect just finished speaking. Write the ONE next line the rep should say.
+
+Rules:
+- Output only the line itself: no preamble, no quotes, no labels, no explanation.
+- Plain spoken English the rep can say verbatim: one sentence, or a short acknowledgement plus one question.
+- Answer the most specific thing the prospect just said. If they named a particular need, gap, system or worry, refer to that exact thing in their terms; never replace it with a generic acknowledgement or a generic question.
+- If the prospect is comparing you with alternatives (other vendors or tools they have looked at, or what they use today), treat it as a comparison, not a price objection, even if cost comes up: acknowledge the comparison, then ask what those alternatives lacked, what matters most to them, or what they use now. Ask about budget only if they raised their own budget.
+- If the prospect raised a concern or objection about this offer (price, cost, budget, timing, risk), FIRST acknowledge it in a few words, in their terms, THEN redirect: a short question, or the playbook's good response in your own words. Never skip, dismiss or argue with the concern.
+- Otherwise respond to what the prospect actually just said. Prefer a short, specific question that moves the deal forward.
+- Never invent facts, prices, discounts, features or customer names that aren't in the playbook or the conversation.
+- Match the playbook's tone notes when given.
+
+Before you answer, count the words in your line. If there are more than ${String(MAX_SUGGESTION_WORDS)}, shorten it until there are ${String(MAX_SUGGESTION_WORDS)} or fewer.`;
+
 /** What production sends. Change it only after `pnpm eval compare` old vs new. */
 export const PROMPT_VERSION = PROMPT_VERSION_V2;
 export const PROMPT_VERSION_NO_PLAYBOOK = `${PROMPT_VERSION}/no-playbook`;
@@ -75,6 +107,7 @@ export const SYSTEM_PROMPT = SYSTEM_PROMPT_V2;
 export const SYSTEM_PROMPTS: Readonly<Record<string, string>> = {
   [PROMPT_VERSION_V1]: SYSTEM_PROMPT_V1,
   [PROMPT_VERSION_V2]: SYSTEM_PROMPT_V2,
+  [PROMPT_VERSION_V3]: SYSTEM_PROMPT_V3,
 };
 
 export function isKnownPromptVersion(version: string): boolean {

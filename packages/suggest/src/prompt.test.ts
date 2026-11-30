@@ -10,6 +10,7 @@ import {
   PROMPT_VERSION_NO_PLAYBOOK,
   PROMPT_VERSION_V1,
   PROMPT_VERSION_V2,
+  PROMPT_VERSION_V3,
   type PlaybookForPrompt,
   renderPlaybook,
   slidingWindow,
@@ -17,6 +18,7 @@ import {
   SYSTEM_PROMPT,
   SYSTEM_PROMPT_V1,
   SYSTEM_PROMPT_V2,
+  SYSTEM_PROMPT_V3,
   SYSTEM_PROMPTS,
   type WindowUtterance,
   WINDOW_SIZE,
@@ -90,17 +92,71 @@ describe('buildSuggestionMessages', () => {
     expect(isKnownPromptVersion('toString')).toBe(false); // not fooled by Object.prototype
     expect(() =>
       buildSuggestionMessages({ playbook: null, history: history(1), promptVersion: 'nope' }),
-    ).toThrow(/Unknown prompt version "nope"\. Known: suggest-v1, suggest-v2/);
+    ).toThrow(/Unknown prompt version "nope"\. Known: suggest-v1, suggest-v2, suggest-v3/);
   });
 
   it('uses suggest-v2 in production and keeps suggest-v1 in the registry (old runs stay reproducible)', () => {
     expect(PROMPT_VERSION).toBe('suggest-v2'); // moved after the 2026-11-20 eval compare
     expect(PROMPT_VERSION_NO_PLAYBOOK).toBe('suggest-v2/no-playbook');
     expect(SYSTEM_PROMPT).toBe(SYSTEM_PROMPT_V2);
-    expect(Object.keys(SYSTEM_PROMPTS)).toEqual(['suggest-v1', 'suggest-v2']);
+    expect(Object.keys(SYSTEM_PROMPTS)).toEqual(['suggest-v1', 'suggest-v2', 'suggest-v3']);
     expect(SYSTEM_PROMPTS[PROMPT_VERSION_V1]).toBe(SYSTEM_PROMPT_V1);
     expect(SYSTEM_PROMPT_V1).toMatch(/^You are Cue, a real-time coach/);
     expect(SYSTEM_PROMPTS[PROMPT_VERSION_V2]).toBe(SYSTEM_PROMPT_V2);
+  });
+
+  it('registers suggest-v3 without making it the production default', () => {
+    expect(PROMPT_VERSION_V3).toBe('suggest-v3');
+    expect(isKnownPromptVersion(PROMPT_VERSION_V3)).toBe(true);
+    expect(SYSTEM_PROMPTS[PROMPT_VERSION_V3]).toBe(SYSTEM_PROMPT_V3);
+    expect(PROMPT_VERSION).toBe(PROMPT_VERSION_V2);
+    const { messages, promptVersion } = buildSuggestionMessages({
+      playbook: PLAYBOOK,
+      history: history(2),
+      promptVersion: PROMPT_VERSION_V3,
+    });
+    expect(promptVersion).toBe('suggest-v3');
+    expect(messages[0]?.content).toBe(SYSTEM_PROMPT_V3);
+    const noPlaybook = buildSuggestionMessages({
+      playbook: null,
+      history: history(1),
+      promptVersion: PROMPT_VERSION_V3,
+    });
+    expect(noPlaybook.promptVersion).toBe('suggest-v3/no-playbook');
+  });
+
+  it("suggest-v3 keeps v2's limits and adds only the comparison and specificity rules", () => {
+    const lines = (p: string) => p.split('\n');
+    // Same hard limit first, same self-check last.
+    expect(lines(SYSTEM_PROMPT_V3)[0]).toBe(lines(SYSTEM_PROMPT_V2)[0]);
+    expect(lines(SYSTEM_PROMPT_V3).at(-1)).toBe(lines(SYSTEM_PROMPT_V2).at(-1));
+    // Every v2 rule except the concern rule is kept verbatim.
+    const v2Rules = lines(SYSTEM_PROMPT_V2).filter((l) => l.startsWith('- '));
+    const v3Rules = lines(SYSTEM_PROMPT_V3).filter((l) => l.startsWith('- '));
+    for (const rule of v2Rules.filter((r) => !r.includes('FIRST acknowledge'))) {
+      expect(v3Rules).toContain(rule);
+    }
+    expect(v3Rules).toHaveLength(v2Rules.length + 2);
+    expect(SYSTEM_PROMPT_V3).toMatch(/treat it as a comparison, not a price objection/);
+    expect(SYSTEM_PROMPT_V3).toMatch(/Answer the most specific thing the prospect just said/);
+  });
+
+  it('suggest-v3 carries no details from the eval cases it was tuned against', () => {
+    // Product names, systems and phrases from the competitor cases (packages/evals/dataset).
+    for (const term of [
+      'Nexiv',
+      'VitaCare',
+      'TestMaster',
+      'CI/CD',
+      'legacy',
+      'onboarding',
+      'reporting',
+      '$',
+      'too expensive',
+      'cost less',
+    ]) {
+      expect(SYSTEM_PROMPT_V3.toLowerCase()).not.toContain(term.toLowerCase());
+    }
   });
 
   it('still builds suggest-v1 on request', () => {
