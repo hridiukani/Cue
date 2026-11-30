@@ -154,6 +154,12 @@ One case per line: a moment where the **prospect just spoke**, the conversation 
 
 **There is no ground-truth "best line" in these datasets,** so rubrics are written by a person. All 43 current rubrics are **DRAFT**: written by Claude from the candidate moments, for you to review. Change a case to `REVIEWED` once you agree with it.
 
+**Rubric changes** (a changed rubric changes its `rubricHash`, so `pnpm eval compare` flags the case; compare only runs graded against the same rubric):
+
+| Date       | Case                              | Change                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-11-30 | `competitor-saas-77-fit-existing` | Fixed a defect: an alternative ("asks what they use today" **or** "explains the CI/CD integration from the playbook") was written as two separate "must" items, so the judge marked the second unmet even on lines it passed. Now one item: "Either asks …, or explains …". The meaning is unchanged. Applied before the v1/v2/v3 rerun, so all three versions are graded against it. |
+
 **Playbooks** (`dataset/playbooks.json`, also DRAFT) are built only from facts stated in each dataset's own calls: TestMaster's $5,000 a month, its CI/CD integration, and so on. That way "invents features" can be judged against something concrete.
 
 **Adding cases:**
