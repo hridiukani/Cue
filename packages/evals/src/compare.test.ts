@@ -84,6 +84,59 @@ describe('compareRuns', () => {
     );
     expect(statusOf(r, 'b')).toBe('only_in_a');
     expect(statusOf(r, 'c')).toBe('only_in_b');
+    expect(r.settingsChanged).toEqual([
+      "case set: 2 → 2 cases (1 only in A, 1 only in B); overall rates aren't comparable",
+    ]);
+    expect(r.sameSettings).toBe(false);
+  });
+
+  it('flags a different judge endpoint or profile, even for the same model name', () => {
+    const groq = fakeRunFile([fakeCase('a', 3, 3)]); // an older file: no label, so groq
+    const selfHosted = fakeRunFile([fakeCase('a', 3, 3)], {
+      judgeEndpoint: 'self-hosted-ollama',
+      judgeSettings: {
+        reasoningEffort: null,
+        maxCompletionTokens: 512,
+        temperature: 0,
+        seed: 7,
+        profile: 'self-hosted-ollama',
+      },
+    });
+    const r = cmp(groq, selfHosted);
+    expect(r.settingsChanged).toEqual([
+      'judge endpoint: groq → self-hosted-ollama',
+      'judge profile: groq → self-hosted-ollama',
+    ]);
+    expect(r.sameSettings).toBe(false);
+    // Two files from the same judge, endpoint and profile: nothing flagged.
+    expect(cmp(selfHosted, selfHosted).settingsChanged).toEqual([]);
+    // A groq file labelled explicitly reads the same as an older unlabelled one.
+    const labelled = fakeRunFile([fakeCase('a', 3, 3)], {
+      judgeEndpoint: 'groq',
+      judgeSettings: { reasoningEffort: 'low', maxCompletionTokens: 512, profile: 'groq' },
+    });
+    expect(cmp(groq, labelled).settingsChanged).toEqual([]);
+  });
+
+  it('flags a judge whose lines were graded under another profile', () => {
+    const ollama = {
+      reasoningEffort: null,
+      maxCompletionTokens: 512,
+      temperature: 0,
+      seed: 7,
+      profile: 'self-hosted-ollama',
+    };
+    const graded = (settings: typeof ollama | null) => {
+      const c = fakeCase('a', 3, 3);
+      return { ...c, runs: c.runs.map((r) => ({ ...r, judgeSettings: settings })) };
+    };
+    const r = cmp(
+      fakeRunFile([graded(null)]),
+      fakeRunFile([graded(ollama)], { judgeEndpoint: 'self-hosted-ollama', judgeSettings: ollama }),
+    );
+    expect(r.settingsChanged).toContain(
+      'judge settings: medium/1024 ×3 → self-hosted-ollama: none/512 temp 0 seed 7 ×3',
+    );
   });
 
   it('says which settings differ, so a judge change is not read as a prompt change', () => {

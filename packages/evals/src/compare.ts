@@ -1,3 +1,4 @@
+import { GROQ_PROFILE_NAME } from './judge';
 import type { RunFile } from './results';
 import { isUngraded } from './scoring';
 
@@ -10,8 +11,9 @@ import { isUngraded } from './scoring';
  * - A case whose rubric (or playbook or window) changed between the runs is
  *   "rubric_changed": its numbers aren't comparable, so it's never called a
  *   regression or an improvement.
- * - Settings that differ (model, prompt, judge, N, case file) are listed so a
- *   change in the judge isn't mistaken for a change in the prompt.
+ * - Settings that differ (model, prompt, judge model, judge endpoint label,
+ *   judge profile, judge settings, N, case file, the set of cases) are listed
+ *   so a change in the judge isn't mistaken for a change in the prompt.
  *
  * With N runs per case, one flipped run moves a case's pass rate by 1/N, so
  * small N is noisy: flaky cases are shown so they can be discounted.
@@ -76,6 +78,25 @@ const diff = (a: number | null, b: number | null): MetricDiff => ({
   delta: a !== null && b !== null ? b - a : null,
 });
 
+const judgeEndpoint = (m: RunFile['meta']) =>
+  m.judgeModel === null ? null : (m.judgeEndpoint ?? GROQ_PROFILE_NAME);
+const judgeProfileName = (m: RunFile['meta']) =>
+  m.judgeModel === null ? null : (m.judgeSettings?.profile ?? GROQ_PROFILE_NAME);
+
+/** "case set: 43 → 36 cases (7 only in A)": a run over other cases has a different denominator. */
+function caseSetChanged(a: RunFile, b: RunFile): string | null {
+  const ia = new Set(a.cases.map((c) => c.id));
+  const ib = new Set(b.cases.map((c) => c.id));
+  const onlyA = [...ia].filter((id) => !ib.has(id)).length;
+  const onlyB = [...ib].filter((id) => !ia.has(id)).length;
+  if (onlyA === 0 && onlyB === 0) return null;
+  const parts = [
+    ...(onlyA > 0 ? [`${String(onlyA)} only in A`] : []),
+    ...(onlyB > 0 ? [`${String(onlyB)} only in B`] : []),
+  ];
+  return `case set: ${String(ia.size)} → ${String(ib.size)} cases (${parts.join(', ')}); overall rates aren't comparable`;
+}
+
 function settingsChanged(a: RunFile['meta'], b: RunFile['meta']): string[] {
   const out: string[] = [];
   const check = (label: string, x: unknown, y: unknown) => {
@@ -84,6 +105,10 @@ function settingsChanged(a: RunFile['meta'], b: RunFile['meta']): string[] {
   check('model', a.model, b.model);
   check('prompt version', a.promptVersion, b.promptVersion);
   check('judge model', a.judgeModel, b.judgeModel);
+  // The label of the judge's endpoint and its profile (older files: groq). Two
+  // endpoints serving "the same" model name needn't grade alike.
+  check('judge endpoint', judgeEndpoint(a), judgeEndpoint(b));
+  check('judge profile', judgeProfileName(a), judgeProfileName(b));
   check('judge version', a.judgeVersion, b.judgeVersion);
   check('runs per case', a.runsPerCase, b.runsPerCase);
   if (a.casesFile.sha256 !== b.casesFile.sha256) out.push('cases file changed');
@@ -175,6 +200,8 @@ export function compareRuns(
   const changed = settingsChanged(a.run.meta, b.run.meta);
   const judgeChange = judgeSettingsChanged(a.run.summary, b.run.summary);
   if (judgeChange) changed.push(judgeChange);
+  const caseChange = caseSetChanged(a.run, b.run);
+  if (caseChange) changed.push(caseChange);
   const sa = a.run.summary;
   const sb = b.run.summary;
   const passRate = diff(sa.passRate, sb.passRate);
