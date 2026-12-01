@@ -67,6 +67,12 @@ export interface RunnerOptions {
    * rather than each waiting it out, and `pnpm eval rejudge` grades them later.
    */
   maxWaitMs?: number;
+  /**
+   * Generation only: the longest one line may spend from its first attempt
+   * (pacing and rate-limit waits included) before it's given up as an error.
+   * Default: no limit, so only maxRetries and maxWaitMs apply.
+   */
+  maxLineWaitMs?: number;
 }
 
 export const DEFAULT_MAX_RETRIES = 8;
@@ -187,7 +193,7 @@ export interface Generation {
 export type GenerateDeps = Pick<RunnerDeps, 'llm' | 'now' | 'sleep' | 'timeout' | 'onRateLimited'>;
 export type GenerateOptions = Pick<
   RunnerOptions,
-  'model' | 'promptVersion' | 'totalTimeoutMs' | 'maxRetries' | 'maxWaitMs'
+  'model' | 'promptVersion' | 'totalTimeoutMs' | 'maxRetries' | 'maxWaitMs' | 'maxLineWaitMs'
 >;
 
 const retryDelay = (err: unknown): number | null => {
@@ -215,6 +221,7 @@ export async function generate(
   });
   const maxRetries = opts.maxRetries ?? DEFAULT_MAX_RETRIES;
   const maxWait = opts.maxWaitMs ?? DEFAULT_MAX_WAIT_MS;
+  const lineStart = deps.now();
   for (let attempt = 0; ; attempt++) {
     let usage: TokenUsage | null = null;
     let raw = '';
@@ -244,9 +251,12 @@ export async function generate(
       return await (gate ? gate.run(attemptOnce) : attemptOnce());
     } catch (err) {
       const wait = retryDelay(err);
+      let overLineLimit = false;
       if (wait !== null && attempt < maxRetries) {
         const ms = backoffMs(attempt, wait);
-        const gaveUp = ms > maxWait;
+        overLineLimit =
+          opts.maxLineWaitMs !== undefined && deps.now() + ms - lineStart > opts.maxLineWaitMs;
+        const gaveUp = ms > maxWait || overLineLimit;
         const values = err instanceof LlmError ? err.opts.rateLimitValues : undefined;
         const message = err instanceof LlmError ? err.opts.rateLimitMessage : undefined;
         deps.onRateLimited?.('model', ms, null, gaveUp, values, message);
@@ -257,7 +267,11 @@ export async function generate(
         }
       }
       const message = err instanceof Error ? err.message : String(err);
-      return { raw, firstTokenMs: null, usage, error: `model: ${message}` };
+      const lineLimit =
+        overLineLimit && opts.maxLineWaitMs !== undefined
+          ? ` (gave up: this line would wait past ${minutes(opts.maxLineWaitMs)} in total)`
+          : '';
+      return { raw, firstTokenMs: null, usage, error: `model: ${message}${lineLimit}` };
     }
   }
 }

@@ -35,7 +35,13 @@ import { REJUDGE_MAX_WAIT_S, rejudgeRun } from './rejudge';
 import { COLOR, formatCompare, formatRun, PLAIN } from './report';
 import { type LoadUtterances, parsePlaybooks, resolveCase, type ResolvedCase } from './resolve';
 import { gitInfo, loadRun, resolveRunRef, type RunFile, saveRun } from './results';
-import { DEFAULT_MAX_WAIT_MS, JudgeGate, runCases, type RunnerDeps } from './runner';
+import {
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_MAX_WAIT_MS,
+  JudgeGate,
+  runCases,
+  type RunnerDeps,
+} from './runner';
 import { isUngraded } from './scoring';
 import { runProblems, summarizeCase, summarizeRun } from './summary';
 
@@ -78,6 +84,9 @@ run options:
   --no-db                 don't connect to the database (cases that need it are skipped)
   --model-interval <s>    at least this many seconds between the starts of generation calls
                           (default 0: none), to stay under the model's tokens-per-minute limit
+  --max-retries <n>       rate-limit retries per request (default 8)
+  --max-line-wait <s>     generation: give a line up as an error once it would wait longer than this
+                          in total, rate limits and pacing included (default: no limit)
   --no-judge              generate and run the deterministic checks only: no judge call at all.
                           Every line is saved "not judged"; grade the file later with pnpm eval rejudge.
 
@@ -150,6 +159,8 @@ async function cmdRun(argv: string[]): Promise<number> {
       'no-db': { type: 'boolean', default: false },
       'no-judge': { type: 'boolean', default: false },
       'model-interval': { type: 'string' },
+      'max-retries': { type: 'string' },
+      'max-line-wait': { type: 'string' },
     },
     strict: true,
   });
@@ -182,6 +193,11 @@ async function cmdRun(argv: string[]): Promise<number> {
   const runsPerCase = positiveInt(values.runs, '--runs', 3);
   const concurrency = positiveInt(values.concurrency, '--concurrency', 4);
   const modelIntervalS = nonNegativeSeconds(values['model-interval'], '--model-interval', 0);
+  const maxRetries = positiveInt(values['max-retries'], '--max-retries', DEFAULT_MAX_RETRIES);
+  const maxLineWaitS =
+    values['max-line-wait'] === undefined
+      ? null
+      : nonNegativeSeconds(values['max-line-wait'], '--max-line-wait', 0);
   const judgeConcurrency = positiveInt(values['judge-concurrency'], '--judge-concurrency', 1);
   const minPassRate =
     values['min-pass-rate'] === undefined ? null : Number(values['min-pass-rate']);
@@ -221,6 +237,8 @@ async function cmdRun(argv: string[]): Promise<number> {
         judgeConcurrency,
         judgeMinIntervalMs: judgeOpts.intervalMs,
         modelMinIntervalMs: modelIntervalS * 1000,
+        maxRetries,
+        ...(maxLineWaitS === null ? {} : { maxLineWaitMs: maxLineWaitS * 1000 }),
         maxWaitMs: judgeOpts.maxWaitMs,
       },
       {
@@ -270,6 +288,8 @@ async function cmdRun(argv: string[]): Promise<number> {
         runsPerCase,
         concurrency,
         ...(modelIntervalS > 0 ? { modelIntervalS } : {}),
+        ...(maxRetries === DEFAULT_MAX_RETRIES ? {} : { maxRetries }),
+        ...(maxLineWaitS === null ? {} : { maxLineWaitS }),
         casesFile: { path: path.relative(REPO_ROOT, CASES_FILE).replace(/\\/g, '/'), sha256: sha },
         selection: { smoke: values.smoke, caseIds: values.case ?? null, categories },
         skipped,

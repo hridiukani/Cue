@@ -333,6 +333,72 @@ describe('runCases', () => {
     expect(starts[2]).toBeGreaterThanOrEqual((starts[1] ?? 0) + 1000);
   });
 
+  it('--max-retries: a patient run keeps a rate-limited line waiting until it gets through', async () => {
+    const clock = new Clock();
+    const rl = () => ({
+      error: new LlmError('rate_limited', 'rl', { status: 429, retryAfterMs: 51_000 }),
+    });
+    const llm = new FakeLlm(clock, [...Array.from({ length: 20 }, rl), { firstTokenMs: 300 }]);
+    const [r] = await runCases(
+      makeCases(1),
+      { ...OPTS, runsPerCase: 1, concurrency: 1, maxRetries: 1000, maxWaitMs: 3_600_000 },
+      { ...deps(llm, new FakeJudge(), clock), judge: null },
+    );
+    expect(llm.requests).toHaveLength(21);
+    expect(r?.runs[0]).toMatchObject({ error: null, firstTokenMs: 300 });
+  });
+
+  it('--max-line-wait: gives a line up as an error once its total wait would pass the limit', async () => {
+    const clock = new Clock();
+    const llm = new FakeLlm(clock, [
+      {
+        error: new LlmError('rate_limited', 'rate limited', { status: 429, retryAfterMs: 60_000 }),
+      },
+    ]);
+    const gaveUp: boolean[] = [];
+    const [r] = await runCases(
+      makeCases(1),
+      {
+        ...OPTS,
+        runsPerCase: 1,
+        concurrency: 1,
+        maxRetries: 1000,
+        maxWaitMs: 3_600_000,
+        maxLineWaitMs: 7_200_000,
+      },
+      {
+        ...deps(llm, new FakeJudge(), clock),
+        judge: null,
+        onRateLimited: (_who, _ms, _info, g) => gaveUp.push(g),
+      },
+    );
+    // 60 s waits: 120 fit in exactly 2 hours, the next one would pass it.
+    expect(gaveUp.filter((g) => !g)).toHaveLength(120);
+    expect(gaveUp.at(-1)).toBe(true);
+    expect(r?.runs[0]?.error).toMatch(
+      /rate limited \(gave up: this line would wait past 120\.0 min in total\)/,
+    );
+    expect(clock.t).toBeLessThanOrEqual(7_200_000);
+  });
+
+  it('a single wait over --max-wait still gives up without blaming the line limit', async () => {
+    const clock = new Clock();
+    const llm = new FakeLlm(clock, [
+      {
+        error: new LlmError('rate_limited', 'rate limited', {
+          status: 429,
+          retryAfterMs: 4_000_000,
+        }),
+      },
+    ]);
+    const [r] = await runCases(
+      makeCases(1),
+      { ...OPTS, runsPerCase: 1, concurrency: 1, maxWaitMs: 3_600_000, maxLineWaitMs: 7_200_000 },
+      { ...deps(llm, new FakeJudge(), clock), judge: null },
+    );
+    expect(r?.runs[0]?.error).toBe('model: rate limited');
+  });
+
   it('without --model-interval, generations start at once (no pacing)', async () => {
     const clock = new Clock();
     const sleeps: number[] = [];

@@ -36,6 +36,10 @@ export interface RunMeta {
   concurrency: number;
   /** --model-interval: seconds between generation starts (missing = no pacing). */
   modelIntervalS?: number;
+  /** --max-retries when not the default 8. */
+  maxRetries?: number;
+  /** --max-line-wait: seconds a generation line may wait in total (missing = no limit). */
+  maxLineWaitS?: number;
   casesFile: { path: string; sha256: string };
   selection: { smoke: boolean; caseIds: string[] | null; categories: string[] | null };
   skipped: { caseId: string; reason: string }[];
