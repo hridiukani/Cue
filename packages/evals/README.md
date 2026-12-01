@@ -92,6 +92,47 @@ Run it again later if it stopped at a daily limit.
 
 - **Mixed judge settings.** Rejudging a run saved before the settings were pinned mixes them (its original lines were graded at medium/1024), which can shift verdicts. The report and `compare` list the mix, for example `medium/1024 ×51, low/512 ×78`.
 - **Changed rubrics are skipped.** A case whose rubric, playbook or window changed since the run is skipped, so one run never mixes two rubrics.
+- **One judge per file.** Filling in ungraded lines uses the run's own judge model and endpoint. Asking for another judge is refused; regrade every line instead (below).
+- **Never overwritten.** Results files are written with "create only": an existing file is never replaced.
+
+## Regrading every line with one judge: `pnpm eval rejudge <run> --all`
+
+To grade several runs with the same judge and identical settings (for example v1, v2 and v3, generated on different days), regrade every line of each:
+
+```sh
+pnpm eval rejudge results/<v3 file>.json --all --judge-model gemma3:27b --judge-profile self-hosted-ollama --accept-rubric competitor-saas-77-fit-existing
+```
+
+- **Every line is regraded** and every earlier verdict is discarded, so the new file holds one judge's verdicts only. A line that can't be regraded is left ungraded rather than keeping the old verdict. A `--no-judge` file is always graded this way.
+- **The judge is named explicitly.** `--judge-model` and `--judge-profile` are both required; nothing defaults.
+- **The file name says who graded it:** `…_graded-by-gemma3-27b.json`. The file records the judge model, the profile's label (`meta.judgeEndpoint`), its settings, the source file, and any case left out or graded against today's rubric. The original file is never changed.
+- **`--accept-rubric <case id>`** grades that case against today's rubric even though it changed since the run (repeatable, recorded in the file). Use it only for a documented rubric fix applied to every version, such as saas-77 under "Rubric changes".
+
+### Judge profiles and the separate judge endpoint
+
+How the judge is asked is defined once per endpoint in `src/config.ts` (`JUDGE_PROFILES`) and recorded with every graded line:
+
+| Profile              | Endpoint                                                                                                                  | Settings                                                                                                                                             | Cases sent    |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| `groq`               | Groq (`GROQ_BASE_URL`, `GROQ_API_KEY`)                                                                                    | The pinned settings above, unchanged: low effort, 512 tokens, 12 s spacing                                                                           | all           |
+| `self-hosted-ollama` | Any OpenAI-compatible server (`JUDGE_BASE_URL`, optional `JUDGE_API_KEY`, `JUDGE_MODEL`), written for Ollama + gemma3:27b | No reasoning-effort parameter, temperature 0, seed 7, JSON-only replies, `max_tokens` 512, no spacing, a 5-minute timeout (the model may be loading) | licensed only |
+
+- **The endpoint's address is never saved.** Results files, logs and error messages record only the model name and the profile label (`self-hosted-ollama`). A connection failure is reported by its error code only.
+- **`--judge-model` must be the model the endpoint serves** (`JUDGE_MODEL`), so a typo can't grade with something else.
+- **`--judge-effort` and `--judge-max-tokens` don't apply to `self-hosted-ollama`:** the profile is fixed so every version is graded the same way.
+- **No real-sales content leaves for a non-Groq judge.** With a profile other than `groq`, cases from datasets without a license (real-sales: 7 of the 43) are left out of the regraded file. 36 cases remain: buying_signal 5, competitor 6, disengaged 2, price_objection 7, send_email 3, stakeholder_approval 6, vague_pain 7. **Rates from such a file aren't comparable with figures over all 43 cases**; the report says so and `compare` flags the different case set.
+- **`compare` flags a different judge.** A different judge model, endpoint label, profile or settings is listed under "settings changed", so a judge change is never read as a prompt change.
+
+### Testing a judge endpoint first: `pnpm eval judge-check`
+
+```sh
+pnpm eval judge-check --judge-model gemma3:27b --judge-profile self-hosted-ollama
+```
+
+Two calls, licensed cases only, nothing saved:
+
+1. **Verdict:** one normal judge call on a real case. It passes if the reply is a verdict the parser accepts.
+2. **Truncation:** a prompt twice as long as the longest real judge prompt, with a random code word at the very start and a question at the end asking for it. A server that silently cuts long prompts to a small context window (Ollama's default) drops the start, so the code word doesn't come back. The provider's prompt-token count is printed too: one far below the estimate also means truncation.
 
 ## What a run reports
 
