@@ -134,6 +134,19 @@ Two calls, licensed cases only, nothing saved:
 1. **Verdict:** one normal judge call on a real case. It passes if the reply is a verdict the parser accepts.
 2. **Truncation:** a prompt twice as long as the longest real judge prompt, with a random code word at the very start and a question at the end asking for it. A server that silently cuts long prompts to a small context window (Ollama's default) drops the start, so the code word doesn't come back. The provider's prompt-token count is printed too: one far below the estimate also means truncation.
 
+### Calibrating a new judge: `pnpm eval calibrate`
+
+```sh
+pnpm eval calibrate results/<v1 graded>.json results/<v2 graded>.json --judge-model gemma3:12b --judge-profile self-hosted-ollama
+```
+
+Regrades every line of each graded run with the candidate judge (into new `_graded-by-…` files; the graded runs are never changed), then compares the candidate's verdicts with the saved ones line by line:
+
+- **pass/fail agreement** (and Cohen's kappa), **mean absolute score difference**, **score correlation** (Pearson), **each judge's mean score and pass rate** (is the candidate more lenient?), **must-not flags** (item by item and per line), **agreement per category**, and **unparseable verdicts** (lines the candidate failed to grade, out of those sent);
+- **repeatability:** an evenly spread sample (`--repeat`, default 30) is graded a second time, to show whether the candidate gives the same score twice.
+
+Only lines both judges graded are compared. A case skipped by the regrade (for example saas-77, whose rubric changed after the reference was graded) isn't compared. **Decision rule, fixed before any run** (`CALIBRATION_RULE` in `src/calibration.ts`): the candidate is acceptable only if pass/fail agreement is at least 80%, the mean score difference is under 0.7, and fewer than 3% of verdicts are unparseable. A summary (model names, the profile label and the numbers only) is saved as `results/calibration_<time>_<judge>.json`.
+
 ## What a run reports
 
 | Metric                | Meaning                                                                                                                                                                                                                                                 |

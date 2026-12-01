@@ -12,6 +12,18 @@ import {
 } from '@cue/db';
 import { loadRootEnvFile } from '@cue/db/node';
 import { GroqClient, isKnownPromptVersion, PROMPT_VERSION, SYSTEM_PROMPTS } from '@cue/suggest';
+import {
+  CALIBRATION_RULE,
+  type CalibrationMetrics,
+  calibrationMetrics,
+  decide,
+  mergePairResults,
+  type PairResult,
+  pairLines,
+  type RepeatPair,
+  repeatStats,
+  spreadSample,
+} from './calibration';
 import { candidateToCaseSkeleton, findCandidates, type ScanRecording } from './candidates';
 import { CATEGORIES, type EvalCase, parseCases, sha256 } from './cases';
 import { checksProblems, formatChecks, runChecksOnly, summarizeChecks } from './checks-run';
@@ -55,11 +67,12 @@ import { gitInfo, loadRun, resolveRunRef, type RunFile, saveRun } from './result
 import {
   DEFAULT_MAX_RETRIES,
   DEFAULT_MAX_WAIT_MS,
+  gradeLine,
   JudgeGate,
   runCases,
   type RunnerDeps,
 } from './runner';
-import { isUngraded } from './scoring';
+import { isUngraded, scoreRun } from './scoring';
 import { runProblems, summarizeCase, summarizeRun } from './summary';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -74,6 +87,7 @@ const USAGE = `Usage:
   pnpm eval checks [options]         generate lines, deterministic checks only (no judge; CI)
   pnpm eval rejudge <run>            grade a saved run's lines into a new file (nothing regenerated)
   pnpm eval judge-check [options]    test a judge endpoint: one verdict call + a truncation test
+  pnpm eval calibrate <run>... [opts] regrade graded runs with another judge and measure agreement
   pnpm eval compare <A> <B>          diff two saved runs (B = after)
   pnpm eval candidates [options]     scan imported calls for candidate moments
   pnpm eval cases                    validate dataset/cases.jsonl and summarise it
@@ -129,6 +143,11 @@ rejudge options (always writes a NEW results file; the original is never changed
   --judge-effort, --judge-max-tokens, --judge-interval   groq profile only, as for run
   --max-wait <s>          default ${String(REJUDGE_MAX_WAIT_S)} for groq (rejudge can afford to wait longer)
   --judge-concurrency <n> default 1
+
+calibrate options (new files only; the graded runs are never changed):
+  <run>...                graded runs to calibrate against (their judge is the reference)
+  --judge-model <id> --judge-profile <name>   the candidate judge, as for rejudge
+  --repeat <n>            grade an evenly spread sample of n lines a second time (default 30)
 
 judge-check options (sends licensed cases only; saves nothing):
   --judge-model <id> --judge-profile <name>   as for rejudge
@@ -799,6 +818,268 @@ async function cmdRejudge(argv: string[]): Promise<number> {
   }
 }
 
+// ------------------------------------------------------------------ calibrate
+
+const pctOrDash = (x: number | null, digits = 1) =>
+  x === null ? '–' : `${(x * 100).toFixed(digits)}%`;
+const numOrDash = (x: number | null, digits = 2) => (x === null ? '–' : x.toFixed(digits));
+
+function formatCalibration(title: string, m: CalibrationMetrics): string {
+  const lines = [
+    title,
+    `  lines compared            ${String(m.pairs)} (sent ${String(m.sent)}, unparseable ${String(m.unparseable)} = ${pctOrDash(m.unparseableShare)})`,
+    `  pass/fail agreement       ${pctOrDash(m.passAgreement)} (Cohen's kappa ${numOrDash(m.passKappa)}; candidate-only passes ${String(m.candidateOnlyPass)}, reference-only passes ${String(m.referenceOnlyPass)})`,
+    `  mean |score difference|   ${numOrDash(m.meanAbsScoreDiff)} (same score on ${pctOrDash(m.exactScoreAgreement)} of lines)`,
+    `  score correlation         ${numOrDash(m.scoreCorrelation)} (Pearson)`,
+    `  mean score                reference ${numOrDash(m.meanScore.reference)} · candidate ${numOrDash(m.meanScore.candidate)}`,
+    `  pass rate                 reference ${pctOrDash(m.passRate.reference)} · candidate ${pctOrDash(m.passRate.candidate)}`,
+    `  must-not flags            item agreement ${pctOrDash(m.mustNot.itemAgreement)} of ${String(m.mustNot.items)} items; flagged by reference ${String(m.mustNot.flaggedByReference)}, by candidate ${String(m.mustNot.flaggedByCandidate)}, by both ${String(m.mustNot.flaggedByBoth)}; line-level agreement ${pctOrDash(m.mustNot.lineAgreement)}`,
+    '  by category               pairs  pass agreement  mean |diff|',
+  ];
+  for (const [cat, c] of Object.entries(m.byCategory)) {
+    lines.push(
+      `    ${cat.padEnd(22)}  ${String(c.pairs).padStart(5)}  ${pctOrDash(c.passAgreement).padStart(14)}  ${numOrDash(c.meanAbsScoreDiff).padStart(11)}`,
+    );
+  }
+  return lines.join('\n');
+}
+
+async function cmdCalibrate(argv: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      'judge-model': { type: 'string' },
+      'judge-profile': { type: 'string' },
+      repeat: { type: 'string' },
+      'no-db': { type: 'boolean', default: false },
+    },
+    allowPositionals: true,
+    strict: true,
+  });
+  if (positionals.length === 0 || !values['judge-model'] || !values['judge-profile']) {
+    throw new Error(
+      `Usage: pnpm eval calibrate <graded run> [<graded run> ...] --judge-model <id> --judge-profile <${Object.keys(JUDGE_PROFILES).join('|')}> [--repeat <n>]`,
+    );
+  }
+  const config = loadEvalConfig();
+  const profile = judgeProfile(values['judge-profile']);
+  const judge = createJudgeClient(profile, values['judge-model'], config);
+  const repeatN = values.repeat === undefined ? 30 : positiveInt(values.repeat, '--repeat', 30);
+  const excludeUnlicensed = !profile.allowsUnlicensedCases;
+  const now = () => performance.now();
+  const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+  const gate = new JudgeGate(1, profile.intervalS * 1000, { now, sleep });
+  const git = await gitInfo(REPO_ROOT);
+  console.log(
+    `Calibrating ${judge.model} (profile ${profile.name}: ${judgeSettingsKey(judge.settings)}) against the saved grades. Decision rule: pass/fail agreement >= ${String(CALIBRATION_RULE.minPassAgreement * 100)}%, mean |score difference| < ${String(CALIBRATION_RULE.maxMeanAbsScoreDiff)}, unparseable < ${String(CALIBRATION_RULE.maxUnparseableShare * 100)}%.`,
+  );
+
+  const perFile: {
+    reference: string;
+    referenceJudge: string;
+    candidateFile: string;
+    result: PairResult;
+    run: RunFile;
+    resolveById: ResolveById;
+    close: () => Promise<void>;
+  }[] = [];
+  try {
+    for (const ref of positionals) {
+      const refFile = await resolveRunRef(
+        RESULTS_DIR,
+        ref.endsWith('.json') ? path.resolve(config.invocationDir, ref) : ref,
+      );
+      const source = await loadRun(refFile);
+      const refJudge = runJudge(source.meta);
+      if (!refJudge)
+        throw new Error(`${path.basename(refFile)} has no grades to calibrate against.`);
+      if (refJudge.model === judge.model) {
+        throw new Error(`${path.basename(refFile)} was graded by ${judge.model} already.`);
+      }
+      if (judge.model === source.meta.model) {
+        throw new Error(`The judge must differ from the model under test (${judge.model}).`);
+      }
+      const resolver = await resolverFor(
+        source,
+        values['no-db'] || excludeUnlicensed,
+        config.databaseUrl,
+      );
+      const total = source.cases
+        .filter((c) => !(excludeUnlicensed && isUnlicensedCase(c)))
+        .flatMap((c) => c.runs)
+        .filter((r) => r.error === null && r.shown !== '').length;
+      console.log(
+        `\n${path.basename(refFile)} (graded by ${refJudge.model}): regrading up to ${String(total)} lines${excludeUnlicensed ? `, real-sales cases left out (cases left: ${casesPerCategory(source.cases.filter((c) => !isUnlicensedCase(c)))})` : ''}.`,
+      );
+      let done = 0;
+      const { run, info } = await rejudgeRun(
+        { file: refFile, run: source },
+        resolver.resolveById,
+        {
+          judge,
+          gate,
+          maxWaitMs: profile.maxWaitS * 1000,
+          onRateLimited: rateLimitProgress(newRateLimitStats()),
+          createdAt: () => new Date().toISOString(),
+          git,
+          onGraded: (_id, r) => {
+            done++;
+            process.stdout.write(isUngraded(r) ? 'U' : r.pass ? '.' : 'F');
+            if (done % 60 === 0 || done === total)
+              process.stdout.write(` ${String(done)}/${String(total)}\n`);
+          },
+        },
+        {
+          mode: 'all',
+          judgeLabel: profile.name,
+          excludeUnlicensed,
+          acceptRubricChange: new Set(),
+        },
+      );
+      const candidateFile = await saveRun(RESULTS_DIR, run);
+      for (const s of info.skipped) {
+        console.log(`\n  skipped ${s.caseId} (not compared): ${s.reason}`);
+      }
+      console.log(
+        `\n  saved ${path.relative(process.cwd(), candidateFile)} (the reference is unchanged)`,
+      );
+      perFile.push({
+        reference: path.basename(refFile),
+        referenceJudge: refJudge.model,
+        candidateFile: path.basename(candidateFile),
+        result: pairLines(source, run),
+        run,
+        resolveById: resolver.resolveById,
+        close: resolver.close,
+      });
+    }
+
+    // Repeatability: grade an evenly spread sample a second time with the same judge.
+    const pool = perFile.flatMap((f) => f.result.pairs.map((p) => ({ file: f, pair: p })));
+    const sample = spreadSample(pool, repeatN);
+    console.log(`\nRepeatability: grading ${String(sample.length)} lines a second time`);
+    const repeats: RepeatPair[] = [];
+    const repeatRows: { caseId: string; index: number; first: number; second: number | null }[] =
+      [];
+    for (const { file, pair } of sample) {
+      const run = file.run.cases.find((c) => c.id === pair.caseId)?.runs[pair.index];
+      const r = await file.resolveById(pair.caseId);
+      if (!run || !r.ok) {
+        repeats.push({ first: pair.candidate, second: null });
+        repeatRows.push({
+          caseId: pair.caseId,
+          index: pair.index,
+          first: pair.candidate.score,
+          second: null,
+        });
+        process.stdout.write('U');
+        continue;
+      }
+      const graded = await gradeLine(r.resolved, run.shown, {
+        judge,
+        gate,
+        maxWaitMs: profile.maxWaitS * 1000,
+      });
+      const second = graded.verdict
+        ? {
+            score: graded.verdict.score,
+            pass: scoreRun({
+              checks: {
+                shown: run.shown,
+                words: run.words,
+                checks: run.checks,
+                pass: run.checks.every((x) => x.pass),
+              },
+              verdict: graded.verdict,
+              error: null,
+            }).pass,
+          }
+        : null;
+      repeats.push({ first: pair.candidate, second });
+      repeatRows.push({
+        caseId: pair.caseId,
+        index: pair.index,
+        first: pair.candidate.score,
+        second: second?.score ?? null,
+      });
+      process.stdout.write(
+        second === null ? 'U' : second.score === pair.candidate.score ? '=' : '≠',
+      );
+    }
+    process.stdout.write('\n');
+
+    const pooled = calibrationMetrics(mergePairResults(perFile.map((f) => f.result)));
+    const decision = decide(pooled);
+    const repeat = repeatStats(repeats);
+    console.log('');
+    for (const f of perFile) {
+      console.log(
+        `${formatCalibration(`${f.reference} vs ${f.candidateFile}`, calibrationMetrics(f.result))}\n`,
+      );
+    }
+    console.log(
+      formatCalibration(
+        `POOLED (reference ${perFile.map((f) => f.referenceJudge).join(', ')} · candidate ${judge.model})`,
+        pooled,
+      ),
+    );
+    console.log(
+      `\nRepeatability: same score on ${String(repeat.sameScore)} of ${String(repeat.lines - repeat.failed)} lines, same pass/fail on ${String(repeat.samePass)}, mean |diff| ${numOrDash(repeat.meanAbsDiff)}${repeat.failed > 0 ? `, ${String(repeat.failed)} failed` : ''}.`,
+    );
+    const unparseable = perFile.flatMap((f) => f.result.unparseable);
+    for (const u of unparseable)
+      console.log(`  unparseable: ${u.caseId} #${String(u.index + 1)}: ${u.error}`);
+    console.log('\nDecision rule (fixed before the run):');
+    for (const c of decision.checks) {
+      console.log(
+        `  ${c.pass ? 'PASS' : 'FAIL'}  ${c.name} ${c.name === 'mean absolute score difference' ? numOrDash(c.value) : pctOrDash(c.value)} (needs ${c.rule})`,
+      );
+    }
+    console.log(
+      `\n${judge.model} is ${decision.acceptable ? 'ACCEPTABLE' : 'NOT acceptable'} as the judge under this rule.`,
+    );
+
+    // A summary file next to the runs: model names, the profile label and the numbers only.
+    await mkdir(RESULTS_DIR, { recursive: true });
+    const stamp = new Date()
+      .toISOString()
+      .replace(/[-:]/g, '')
+      .replace(/\.\d+Z$/, 'Z');
+    const summaryFile = path.join(
+      RESULTS_DIR,
+      `calibration_${stamp}_${judge.model.replace(/[^a-zA-Z0-9.-]+/g, '-')}.json`,
+    );
+    await writeFile(
+      summaryFile,
+      `${JSON.stringify(
+        {
+          createdAt: new Date().toISOString(),
+          git,
+          judge: { model: judge.model, label: profile.name, settings: judge.settings },
+          rule: CALIBRATION_RULE,
+          files: perFile.map((f) => ({
+            reference: f.reference,
+            referenceJudge: f.referenceJudge,
+            candidate: f.candidateFile,
+            metrics: calibrationMetrics(f.result),
+            unparseable: f.result.unparseable,
+          })),
+          pooled,
+          decision,
+          repeat: { ...repeat, rows: repeatRows },
+        },
+        null,
+        2,
+      )}\n`,
+      { encoding: 'utf8', flag: 'wx' },
+    );
+    console.log(`Saved ${path.relative(process.cwd(), summaryFile)}`);
+    return 0;
+  } finally {
+    for (const f of perFile) await f.close();
+  }
+}
+
 // ------------------------------------------------------------------ judge-check
 
 async function cmdJudgeCheck(argv: string[]): Promise<number> {
@@ -978,6 +1259,8 @@ async function main(): Promise<number> {
       return cmdRejudge(rest);
     case 'judge-check':
       return cmdJudgeCheck(rest);
+    case 'calibrate':
+      return cmdCalibrate(rest);
     case 'checks':
       return cmdChecks(rest);
     case 'compare':
