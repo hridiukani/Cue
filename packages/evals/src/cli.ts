@@ -24,6 +24,7 @@ import {
   loadEvalConfig,
   useColor,
 } from './config';
+import { approxTokens, checkJudge, TRUNCATION_FACTOR } from './judge-check';
 import { createJudgeClient } from './judge-endpoint';
 import {
   GROQ_PROFILE_NAME,
@@ -72,6 +73,7 @@ const USAGE = `Usage:
   pnpm eval [run] [options]          run the eval and save the result
   pnpm eval checks [options]         generate lines, deterministic checks only (no judge; CI)
   pnpm eval rejudge <run>            grade a saved run's lines into a new file (nothing regenerated)
+  pnpm eval judge-check [options]    test a judge endpoint: one verdict call + a truncation test
   pnpm eval compare <A> <B>          diff two saved runs (B = after)
   pnpm eval candidates [options]     scan imported calls for candidate moments
   pnpm eval cases                    validate dataset/cases.jsonl and summarise it
@@ -127,6 +129,9 @@ rejudge options (always writes a NEW results file; the original is never changed
   --judge-effort, --judge-max-tokens, --judge-interval   groq profile only, as for run
   --max-wait <s>          default ${String(REJUDGE_MAX_WAIT_S)} for groq (rejudge can afford to wait longer)
   --judge-concurrency <n> default 1
+
+judge-check options (sends licensed cases only; saves nothing):
+  --judge-model <id> --judge-profile <name>   as for rejudge
 
 compare options:
   A and B are "latest", "previous", a file path, or the start of a file name in results/
@@ -794,6 +799,65 @@ async function cmdRejudge(argv: string[]): Promise<number> {
   }
 }
 
+// ------------------------------------------------------------------ judge-check
+
+async function cmdJudgeCheck(argv: string[]): Promise<number> {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      'judge-model': { type: 'string' },
+      'judge-profile': { type: 'string' },
+    },
+    strict: true,
+  });
+  if (!values['judge-model'] || !values['judge-profile']) {
+    throw new Error(
+      `Usage: pnpm eval judge-check --judge-model <id> --judge-profile <${Object.keys(JUDGE_PROFILES).join('|')}>`,
+    );
+  }
+  const profile = judgeProfile(values['judge-profile']);
+  const config = loadEvalConfig();
+  const judge = createJudgeClient(profile, values['judge-model'], config);
+  const { cases } = await readCases();
+  const playbooks = parsePlaybooks(await readFile(PLAYBOOKS_FILE, 'utf8'));
+  // Licensed content only: cases whose dataset has a license and whose window is in cases.jsonl.
+  const licensed: ResolvedCase[] = [];
+  for (const c of cases) {
+    if (
+      c.window === null ||
+      isUnlicensedCase({ dataset: c.source.dataset, license: c.source.license })
+    )
+      continue;
+    const r = await resolveCase(c, playbooks, null);
+    if (r.ok) licensed.push(r.resolved);
+  }
+  const sample = licensed[0];
+  if (!sample) throw new Error('No licensed case with an inline window in dataset/cases.jsonl.');
+  const codeWord = `CUE-${randomUUID().slice(0, 8).toUpperCase()}`;
+  console.log(
+    `Checking judge ${judge.model} (profile ${profile.name}: ${judgeSettingsKey(judge.settings)}) with licensed content only (${String(licensed.length)} cases).`,
+  );
+  const result = await checkJudge(judge, {
+    sample,
+    line: 'I hear you on budget. What would it need to save your team each month to be worth it?',
+    cases: licensed,
+    codeWord,
+  });
+  const tok = (u: { promptTokens: number; completionTokens: number } | null) =>
+    u
+      ? `${String(u.promptTokens)} prompt + ${String(u.completionTokens)} completion tokens`
+      : 'no usage reported';
+  const v = result.verdict;
+  console.log(
+    `\n1. Verdict call (${v.caseId}): ${v.ok ? 'PASS' : 'FAIL'} in ${(v.ms / 1000).toFixed(1)} s, ${tok(v.usage)}\n   ${v.detail}`,
+  );
+  const t = result.truncation;
+  console.log(
+    `\n2. Truncation test: ${t.ok ? 'PASS' : 'FAIL'} in ${(t.ms / 1000).toFixed(1)} s, ${tok(t.usage)}\n   prompt ${String(t.promptChars)} chars (~${String(approxTokens(t.promptChars))} tokens), ${String(TRUNCATION_FACTOR)}× the longest judge prompt (${String(t.longestJudgePromptChars)} chars, ~${String(approxTokens(t.longestJudgePromptChars))} tokens)\n   ${t.detail}${t.answer !== null && !t.ok ? `\n   answer: ${t.answer}` : ''}`,
+  );
+  return v.ok && t.ok ? 0 : 1;
+}
+
 // ------------------------------------------------------------------ compare
 
 async function cmdCompare(argv: string[]): Promise<number> {
@@ -912,6 +976,8 @@ async function main(): Promise<number> {
   switch (first) {
     case 'rejudge':
       return cmdRejudge(rest);
+    case 'judge-check':
+      return cmdJudgeCheck(rest);
     case 'checks':
       return cmdChecks(rest);
     case 'compare':
