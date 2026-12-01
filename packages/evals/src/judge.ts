@@ -139,10 +139,19 @@ export type ReasoningEffort = 'low' | 'medium' | 'high';
  * and compare say when runs were graded with different settings.
  */
 export interface JudgeSettings {
-  /** Sent only to reasoning models (gpt-oss); other models ignore it. */
-  reasoningEffort: ReasoningEffort;
+  /**
+   * Sent only to reasoning models (gpt-oss). null = never sent: the profile is
+   * for a model without a reasoning-effort setting.
+   */
+  reasoningEffort: ReasoningEffort | null;
   /** Counts hidden reasoning too; providers count this cap against tokens-per-minute limits. */
   maxCompletionTokens: number;
+  /** Missing = 0, which is what every run before judge profiles sent. */
+  temperature?: number;
+  /** Missing = no seed sent. */
+  seed?: number;
+  /** The judge profile these came from (JUDGE_PROFILES in config.ts). Missing = groq (older files). */
+  profile?: string;
 }
 
 /**
@@ -155,8 +164,27 @@ export const LEGACY_JUDGE_SETTINGS: JudgeSettings = {
   maxCompletionTokens: 1024,
 };
 
-export const judgeSettingsKey = (s: JudgeSettings): string =>
-  `${s.reasoningEffort}/${String(s.maxCompletionTokens)}`;
+/**
+ * A short label for how the judge was asked, e.g. "low/512" (Groq) or
+ * "self-hosted-ollama: none/512 temp 0 seed 7". Runs graded under different
+ * keys aren't comparable. The groq profile keeps the plain form, so files
+ * saved before profiles existed read the same.
+ */
+export function judgeSettingsKey(s: JudgeSettings): string {
+  const parts = [`${s.reasoningEffort ?? 'none'}/${String(s.maxCompletionTokens)}`];
+  const profile = s.profile ?? GROQ_PROFILE_NAME;
+  if (profile !== GROQ_PROFILE_NAME) {
+    parts.push(`temp ${String(s.temperature ?? 0)}`);
+    if (s.seed !== undefined) parts.push(`seed ${String(s.seed)}`);
+    return `${profile}: ${parts.join(' ')}`;
+  }
+  if ((s.temperature ?? 0) !== 0) parts.push(`temp ${String(s.temperature)}`);
+  if (s.seed !== undefined) parts.push(`seed ${String(s.seed)}`);
+  return parts.join(' ');
+}
+
+/** The profile every run before judge profiles used (and `pnpm eval` still does). */
+export const GROQ_PROFILE_NAME = 'groq';
 
 export interface JudgeClient {
   readonly model: string;
@@ -288,16 +316,41 @@ export class JudgeHttpError extends Error {
   }
 }
 
-/** Groq (OpenAI-compatible) JSON-mode completion, not streamed: the judge's speed doesn't matter. */
+/**
+ * A network failure, with nothing that could name the endpoint: Node's fetch
+ * errors carry the address in their cause, and judge errors are saved in
+ * results files and printed in logs, where the judge's URL must never appear.
+ */
+export function endpointFailure(err: unknown): JudgeHttpError {
+  const name = err instanceof Error ? err.name : '';
+  if (name === 'TimeoutError' || name === 'AbortError') {
+    return new JudgeHttpError(0, 'judge endpoint timed out', null);
+  }
+  const cause = err instanceof Error ? (err.cause as { code?: unknown } | undefined) : undefined;
+  const code = typeof cause?.code === 'string' && /^[A-Z_]+$/.test(cause.code) ? cause.code : null;
+  return new JudgeHttpError(0, `judge endpoint unreachable${code ? ` (${code})` : ''}`, null);
+}
+
+/**
+ * An OpenAI-compatible chat endpoint (Groq, or a self-hosted server such as
+ * Ollama), JSON-mode, not streamed: the judge's speed doesn't matter. What is
+ * sent follows the settings: reasoning effort only when set and the model is
+ * gpt-oss, a seed only when set.
+ */
 export class GroqJudgeClient implements JudgeClient {
   readonly settings: JudgeSettings;
   constructor(
     readonly model: string,
     private readonly opts: {
-      apiKey: string;
+      /** Optional: a self-hosted server may not need one. */
+      apiKey: string | undefined;
       baseUrl: string;
       fetch?: FetchFn;
       settings: JudgeSettings;
+      /** Groq takes max_completion_tokens; Ollama's OpenAI API documents max_tokens. Default: max_completion_tokens. */
+      tokenLimitParam?: 'max_completion_tokens' | 'max_tokens';
+      /** Default 60 s. A self-hosted model may need longer, e.g. while it loads. */
+      timeoutMs?: number;
     },
   ) {
     this.settings = opts.settings;
@@ -305,24 +358,31 @@ export class GroqJudgeClient implements JudgeClient {
 
   async complete(messages: ChatMessage[]): Promise<{ text: string; usage: TokenUsage | null }> {
     const fetchFn = this.opts.fetch ?? ((url, init) => fetch(url, init));
-    const res = await fetchFn(`${this.opts.baseUrl.replace(/\/$/, '')}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${this.opts.apiKey}`,
-      },
-      body: JSON.stringify({
-        model: this.model,
-        messages,
-        temperature: 0,
-        max_completion_tokens: this.settings.maxCompletionTokens,
-        response_format: { type: 'json_object' },
-        ...(/(^|\/)gpt-oss/i.test(this.model)
-          ? { reasoning_effort: this.settings.reasoningEffort, include_reasoning: false }
-          : {}),
-      }),
-      signal: AbortSignal.timeout(60_000),
-    });
+    const s = this.settings;
+    let res: Response;
+    try {
+      res = await fetchFn(`${this.opts.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(this.opts.apiKey ? { authorization: `Bearer ${this.opts.apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: this.model,
+          messages,
+          temperature: s.temperature ?? 0,
+          [this.opts.tokenLimitParam ?? 'max_completion_tokens']: s.maxCompletionTokens,
+          response_format: { type: 'json_object' },
+          ...(s.seed !== undefined ? { seed: s.seed } : {}),
+          ...(s.reasoningEffort !== null && /(^|\/)gpt-oss/i.test(this.model)
+            ? { reasoning_effort: s.reasoningEffort, include_reasoning: false }
+            : {}),
+        }),
+        signal: AbortSignal.timeout(this.opts.timeoutMs ?? 60_000),
+      });
+    } catch (err) {
+      throw endpointFailure(err);
+    }
     if (!res.ok) {
       if (res.status === 429) {
         const info = parseRateLimit(res.headers, await res.text().catch(() => ''));
