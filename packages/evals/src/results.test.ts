@@ -43,6 +43,14 @@ describe('results store', () => {
     await expect(resolveRunRef(dir, 'zzz')).rejects.toThrow(/No run/);
   });
 
+  it('never overwrites an existing results file', async () => {
+    const run = fakeRunFile([fakeCase('a', 3, 3)]);
+    const file = await saveRun(dir, run);
+    const other = fakeRunFile([fakeCase('a', 0, 3)]); // same time, model and prompt: same name
+    await expect(saveRun(dir, other)).rejects.toThrow(/EEXIST/);
+    expect(await loadRun(file)).toEqual(run);
+  });
+
   it('says so when there is no previous run', async () => {
     await saveRun(dir, fakeRunFile([fakeCase('a', 3, 3)]));
     await expect(resolveRunRef(dir, 'previous')).rejects.toThrow(/No previous run/);

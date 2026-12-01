@@ -30,6 +30,11 @@ export interface RunMeta {
   model: string;
   /** null = generated with `pnpm eval --no-judge`: nothing graded yet. */
   judgeModel: string | null;
+  /**
+   * The judge profile's label (e.g. "groq", "self-hosted-ollama"), never the
+   * endpoint's address. Missing = groq (every run before judge profiles).
+   */
+  judgeEndpoint?: string;
   judgeVersion: string;
   promptVersion: string;
   runsPerCase: number;
@@ -132,17 +137,24 @@ const RunFileSchema = z
 const slug = (s: string) => s.replace(/[^a-zA-Z0-9.-]+/g, '-').replace(/^-+|-+$/g, '');
 
 export function runFileName(
-  meta: Pick<RunMeta, 'createdAt' | 'model' | 'promptVersion' | 'rejudge'>,
+  meta: Pick<RunMeta, 'createdAt' | 'model' | 'promptVersion' | 'rejudge'> &
+    Partial<Pick<RunMeta, 'judgeModel'>>,
 ): string {
   const stamp = meta.createdAt.replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-  const suffix = meta.rejudge ? '_rejudged' : '';
+  // A regrade of every line names its judge, so files graded by different judges never look alike.
+  const suffix = !meta.rejudge
+    ? ''
+    : meta.rejudge.mode === 'all' && meta.judgeModel
+      ? `_graded-by-${slug(meta.judgeModel)}`
+      : '_rejudged';
   return `${stamp}_${slug(meta.model)}_${slug(meta.promptVersion)}${suffix}.json`;
 }
 
 export async function saveRun(dir: string, run: RunFile): Promise<string> {
   await mkdir(dir, { recursive: true });
   const file = path.join(dir, runFileName(run.meta));
-  await writeFile(file, `${JSON.stringify(run, null, 2)}\n`, 'utf8');
+  // 'wx': never overwrite an existing results file (two runs in the same second fail loudly).
+  await writeFile(file, `${JSON.stringify(run, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
   return file;
 }
 

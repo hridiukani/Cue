@@ -16,8 +16,17 @@ import { candidateToCaseSkeleton, findCandidates, type ScanRecording } from './c
 import { CATEGORIES, type EvalCase, parseCases, sha256 } from './cases';
 import { checksProblems, formatChecks, runChecksOnly, summarizeChecks } from './checks-run';
 import { compareRuns } from './compare';
-import { JUDGE_PINNED, loadEvalConfig, useColor } from './config';
 import {
+  JUDGE_PINNED,
+  JUDGE_PROFILES,
+  type JudgeProfile,
+  judgeProfile,
+  loadEvalConfig,
+  useColor,
+} from './config';
+import { createJudgeClient } from './judge-endpoint';
+import {
+  GROQ_PROFILE_NAME,
   GroqJudgeClient,
   JUDGE_VERSION,
   type JudgeSettings,
@@ -31,7 +40,14 @@ import {
   type RateLimitStats,
   recordRateLimit,
 } from './rate-limits';
-import { REJUDGE_MAX_WAIT_S, rejudgeRun } from './rejudge';
+import {
+  isUnlicensedCase,
+  REJUDGE_MAX_WAIT_S,
+  type RejudgeOptions,
+  type ResolveById,
+  rejudgeRun,
+  runJudge,
+} from './rejudge';
 import { COLOR, formatCompare, formatRun, PLAIN } from './report';
 import { type LoadUtterances, parsePlaybooks, resolveCase, type ResolvedCase } from './resolve';
 import { gitInfo, loadRun, resolveRunRef, type RunFile, saveRun } from './results';
@@ -55,7 +71,7 @@ const CANDIDATES_DIR = path.join(PACKAGE_ROOT, 'candidates');
 const USAGE = `Usage:
   pnpm eval [run] [options]          run the eval and save the result
   pnpm eval checks [options]         generate lines, deterministic checks only (no judge; CI)
-  pnpm eval rejudge <run>            grade a saved run's ungraded lines (nothing regenerated)
+  pnpm eval rejudge <run>            grade a saved run's lines into a new file (nothing regenerated)
   pnpm eval compare <A> <B>          diff two saved runs (B = after)
   pnpm eval candidates [options]     scan imported calls for candidate moments
   pnpm eval cases                    validate dataset/cases.jsonl and summarise it
@@ -98,10 +114,18 @@ checks options (no judge, so no judge quota; nothing saved to results/):
   --json <file>           write the summary and every line as JSON here
   --markdown <file>       append the report as Markdown
 
-rejudge options (writes a new results file; the original is kept):
+rejudge options (always writes a NEW results file; the original is never changed):
   <run> is "latest", "previous", a file path, or the start of a file name in results/
-  --judge-effort, --judge-max-tokens, --judge-interval   as for run (pinned in src/config.ts)
-  --max-wait <s>          default ${String(REJUDGE_MAX_WAIT_S)} (rejudge can afford to wait longer)
+  Default: grade only the ungraded lines, with the run's own judge (one judge per file).
+  --all                   regrade EVERY line, discarding earlier verdicts (always, for a --no-judge
+                          file). Needs --judge-model and --judge-profile, named explicitly.
+  --judge-model <id>      the judge model (for the separate endpoint: the JUDGE_MODEL it serves)
+  --judge-profile <name>  ${Object.keys(JUDGE_PROFILES).join(' | ')} (src/config.ts JUDGE_PROFILES). A profile
+                          other than groq never gets cases without a license (real-sales): they're left out.
+  --accept-rubric <id>    with --all: grade this case against today's rubric although it changed
+                          since the run (repeatable; recorded in the file)
+  --judge-effort, --judge-max-tokens, --judge-interval   groq profile only, as for run
+  --max-wait <s>          default ${String(REJUDGE_MAX_WAIT_S)} for groq (rejudge can afford to wait longer)
   --judge-concurrency <n> default 1
 
 compare options:
@@ -524,12 +548,23 @@ function judgeFlags(
     'judge-interval'?: string;
     'max-wait'?: string;
   },
-  defaults: { settings: JudgeSettings; intervalS: number; maxWaitS: number },
+  defaults: { settings: JudgeSettings; intervalS: number; maxWaitS: number; profileName?: string },
 ): { settings: JudgeSettings; intervalMs: number; maxWaitMs: number } {
+  const profileName = defaults.profileName ?? GROQ_PROFILE_NAME;
+  if (
+    profileName !== GROQ_PROFILE_NAME &&
+    (values['judge-effort'] !== undefined || values['judge-max-tokens'] !== undefined)
+  ) {
+    throw new Error(
+      `Judge profile ${profileName} is defined once in src/config.ts (JUDGE_PROFILES), so every version is graded the same way: --judge-effort and --judge-max-tokens can't override it.`,
+    );
+  }
   const effort = values['judge-effort'] ?? defaults.settings.reasoningEffort;
-  const reasoningEffort = EFFORTS.find((e) => e === effort);
-  if (!reasoningEffort) throw new Error(`--judge-effort must be one of ${EFFORTS.join(', ')}`);
+  const reasoningEffort = effort === null ? null : EFFORTS.find((e) => e === effort);
+  if (reasoningEffort === undefined)
+    throw new Error(`--judge-effort must be one of ${EFFORTS.join(', ')}`);
   const settings: JudgeSettings = {
+    ...defaults.settings,
     reasoningEffort,
     maxCompletionTokens: positiveInt(
       values['judge-max-tokens'],
@@ -537,9 +572,9 @@ function judgeFlags(
       defaults.settings.maxCompletionTokens,
     ),
   };
-  if (judgeSettingsKey(settings) !== judgeSettingsKey(JUDGE_PINNED.settings)) {
+  if (judgeSettingsKey(settings) !== judgeSettingsKey(defaults.settings)) {
     console.warn(
-      `Warning: judge settings ${judgeSettingsKey(settings)} differ from the pinned ${judgeSettingsKey(JUDGE_PINNED.settings)} (src/config.ts): verdicts won't be comparable with pinned runs.`,
+      `Warning: judge settings ${judgeSettingsKey(settings)} differ from the pinned ${judgeSettingsKey(defaults.settings)} (src/config.ts): verdicts won't be comparable with pinned runs.`,
     );
   }
   return {
@@ -574,11 +609,55 @@ function printRateLimits(stats: RateLimitStats): void {
 
 // ------------------------------------------------------------------ rejudge
 
+/** "competitor 6, price_objection 7 · total 36": cases per category in a run. */
+function casesPerCategory(cases: readonly { category: string }[]): string {
+  const m = new Map<string, number>();
+  for (const c of cases) m.set(c.category, (m.get(c.category) ?? 0) + 1);
+  const parts = [...m.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, n]) => `${k} ${String(n)}`);
+  return `${parts.join(', ')} · total ${String(cases.length)}`;
+}
+
+async function resolverFor(
+  source: RunFile,
+  noDb: boolean,
+  databaseUrl: string | undefined,
+): Promise<{ resolveById: ResolveById; close: () => Promise<void> }> {
+  const { cases } = await readCases();
+  const byId = new Map(cases.map((c) => [c.id, c]));
+  const playbooks = parsePlaybooks(await readFile(PLAYBOOKS_FILE, 'utf8'));
+  const needsDb = source.cases.some((c) => byId.get(c.id)?.window === null);
+  const conn = needsDb && !noDb ? connectDb(databaseUrl) : null;
+  return {
+    resolveById: async (caseId) => {
+      const c = byId.get(caseId);
+      if (!c) return { ok: false, reason: 'no longer in dataset/cases.jsonl' };
+      try {
+        const r = await resolveCase(c, playbooks, conn ? dbLoader(conn.db) : null);
+        return r.ok ? { ok: true, resolved: r.resolved } : { ok: false, reason: r.reason };
+      } catch (err) {
+        return {
+          ok: false,
+          reason: `database: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    },
+    close: async () => {
+      await conn?.close();
+    },
+  };
+}
+
 async function cmdRejudge(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
     options: {
       ...JUDGE_FLAGS,
+      'judge-model': { type: 'string' },
+      'judge-profile': { type: 'string' },
+      all: { type: 'boolean', default: false },
+      'accept-rubric': { type: 'string', multiple: true },
       'judge-concurrency': { type: 'string' },
       'no-db': { type: 'boolean', default: false },
     },
@@ -587,14 +666,7 @@ async function cmdRejudge(argv: string[]): Promise<number> {
   });
   const [ref] = positionals;
   if (!ref || positionals.length > 1) throw new Error('Usage: pnpm eval rejudge <results file>');
-  const judgeOpts = judgeFlags(values, {
-    settings: JUDGE_PINNED.settings,
-    intervalS: JUDGE_PINNED.intervalS,
-    maxWaitS: REJUDGE_MAX_WAIT_S,
-  });
-  const judgeConcurrency = positiveInt(values['judge-concurrency'], '--judge-concurrency', 1);
   const config = loadEvalConfig();
-  if (!config.groqApiKey) throw new Error('GROQ_API_KEY is not set (.env, or the CI secret).');
 
   // A bare name is looked up in results/; a path is resolved from where the command was typed.
   const sourceFile = await resolveRunRef(
@@ -602,55 +674,89 @@ async function cmdRejudge(argv: string[]): Promise<number> {
     ref.endsWith('.json') ? path.resolve(config.invocationDir, ref) : ref,
   );
   const source = await loadRun(sourceFile);
-  const sourceJudge = source.meta.judgeModel;
-  if (sourceJudge === null) {
+  const previous = runJudge(source.meta);
+  // A --no-judge file has nothing to keep: every line is graded by the judge given.
+  const all = values.all || previous === null;
+  const acceptRubric = new Set(values['accept-rubric'] ?? []);
+  if (acceptRubric.size > 0 && !all) {
+    throw new Error('--accept-rubric only applies with --all (every line regraded by one judge).');
+  }
+  let judgeModel: string;
+  let profile: JudgeProfile;
+  if (all) {
+    // Regrading every line replaces the judge: name it, never default it.
+    if (!values['judge-model'] || !values['judge-profile']) {
+      throw new Error(
+        `Regrading every line needs the judge named explicitly: --judge-model <id> --judge-profile <${Object.keys(JUDGE_PROFILES).join('|')}>.`,
+      );
+    }
+    judgeModel = values['judge-model'];
+    profile = judgeProfile(values['judge-profile']);
+  } else {
+    judgeModel = values['judge-model'] ?? previous.model;
+    profile = judgeProfile(values['judge-profile'] ?? previous.label);
+  }
+  if (judgeModel === source.meta.model) {
     throw new Error(
-      `${path.basename(sourceFile)} was generated with --no-judge, so it has no judge yet. Grading it needs a judge to be chosen explicitly, which rejudge doesn't support yet.`,
+      `The judge must be a different model from the one under test (both are ${judgeModel}).`,
     );
   }
-  const pending = source.cases.flatMap((c) => c.runs).filter((r) => isUngraded(r)).length;
+  const judgeOpts = judgeFlags(values, {
+    settings: profile.settings,
+    intervalS: profile.intervalS,
+    maxWaitS: profile.endpoint === 'groq' ? REJUDGE_MAX_WAIT_S : profile.maxWaitS,
+    profileName: profile.name,
+  });
+  const judgeConcurrency = positiveInt(values['judge-concurrency'], '--judge-concurrency', 1);
+  const judge = createJudgeClient(profile, judgeModel, config);
+  const excludeUnlicensed = all && !profile.allowsUnlicensedCases;
+  const options: RejudgeOptions = {
+    mode: all ? 'all' : 'ungraded',
+    judgeLabel: profile.name,
+    excludeUnlicensed,
+    acceptRubricChange: acceptRubric,
+  };
+
+  const lines = source.cases.flatMap((c) => c.runs);
+  const pending = all
+    ? lines.filter((r) => r.error === null && r.shown !== '').length
+    : lines.filter((r) => isUngraded(r)).length;
   console.log(
-    `${path.basename(sourceFile)}: ${String(pending)} of ${String(source.summary.runs)} runs ungraded (model ${source.meta.model}, prompt ${source.meta.promptVersion}).`,
+    `${path.basename(sourceFile)}: model ${source.meta.model}, prompt ${source.meta.promptVersion}, ${String(source.summary.runs)} runs, judge ${previous ? `${previous.model} (${previous.label})` : 'none (--no-judge)'}.`,
   );
-  if (pending === 0) {
+  if (!all && pending === 0) {
     console.log('Nothing to re-grade.');
     return 0;
   }
+  // Only the model and the profile label: never the endpoint's address.
   console.log(
-    `Re-grading them from the saved lines with ${sourceJudge} at ${judgeSettingsKey(judgeOpts.settings)} (effort/max tokens), one call every ${String(judgeOpts.intervalMs / 1000)} s, waiting out retry-after up to ${String(judgeOpts.maxWaitMs / 1000)} s.`,
+    `${all ? 'Regrading EVERY line' : `Grading the ${String(pending)} ungraded line(s)`} with ${judgeModel} (profile ${profile.name}: ${judgeSettingsKey(judgeOpts.settings)}), ${judgeOpts.intervalMs > 0 ? `one call every ${String(judgeOpts.intervalMs / 1000)} s` : 'no spacing'}, waiting out retry-after up to ${String(judgeOpts.maxWaitMs / 1000)} s.`,
   );
+  if (excludeUnlicensed) {
+    const kept = source.cases.filter((c) => !isUnlicensedCase(c));
+    const left = source.cases.length - kept.length;
+    console.log(
+      `Profile ${profile.name} isn't sent datasets without a license: leaving out ${String(left)} real-sales-derived case(s). Cases left: ${casesPerCategory(kept)}. Rates from this file are NOT comparable with figures over all ${String(source.cases.length)} cases.`,
+    );
+  }
 
-  const { cases } = await readCases();
-  const byId = new Map(cases.map((c) => [c.id, c]));
-  const playbooks = parsePlaybooks(await readFile(PLAYBOOKS_FILE, 'utf8'));
-  const needsDb = source.cases.some((c) => byId.get(c.id)?.window === null);
-  const conn = needsDb && !values['no-db'] ? connectDb(config.databaseUrl) : null;
+  const resolver = await resolverFor(source, values['no-db'], config.databaseUrl);
   try {
     const rateLimits = newRateLimitStats();
     let done = 0;
     const now = () => performance.now();
     const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+    const total = excludeUnlicensed
+      ? source.cases
+          .filter((c) => !isUnlicensedCase(c))
+          .flatMap((c) => c.runs)
+          .filter((r) => r.error === null && r.shown !== '').length
+      : pending;
     const { run, info } = await rejudgeRun(
       { file: sourceFile, run: source },
-      async (caseId) => {
-        const c = byId.get(caseId);
-        if (!c) return { ok: false, reason: 'no longer in dataset/cases.jsonl' };
-        try {
-          const r = await resolveCase(c, playbooks, conn ? dbLoader(conn.db) : null);
-          return r.ok ? { ok: true, resolved: r.resolved } : { ok: false, reason: r.reason };
-        } catch (err) {
-          return {
-            ok: false,
-            reason: `database: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-      },
+      resolver.resolveById,
       {
-        judge: new GroqJudgeClient(sourceJudge, {
-          apiKey: config.groqApiKey,
-          baseUrl: config.groqBaseUrl,
-          settings: judgeOpts.settings,
-        }),
+        judge,
         gate: new JudgeGate(judgeConcurrency, judgeOpts.intervalMs, { now, sleep }),
         maxWaitMs: judgeOpts.maxWaitMs,
         onRateLimited: rateLimitProgress(rateLimits),
@@ -659,24 +765,32 @@ async function cmdRejudge(argv: string[]): Promise<number> {
         onGraded: (_id, r) => {
           done++;
           process.stdout.write(isUngraded(r) ? 'U' : r.pass ? '.' : 'F');
-          if (done % 60 === 0 || done === pending)
-            process.stdout.write(` ${String(done)}/${String(pending)}\n`);
+          if (done % 60 === 0 || done === total)
+            process.stdout.write(` ${String(done)}/${String(total)}\n`);
         },
       },
+      options,
     );
     run.meta.rateLimits = rateLimits;
     const file = await saveRun(RESULTS_DIR, run);
     console.log(`\n${formatRun(run, useColor(process.stdout.isTTY) ? COLOR : PLAIN)}`);
     printRateLimits(rateLimits);
     for (const s of info.skipped) console.log(`Skipped ${s.caseId}: ${s.reason}`);
+    for (const id of info.rubricAccepted ?? [])
+      console.log(`Graded against today's rubric (--accept-rubric): ${id}`);
+    if (info.excluded && info.excluded.length > 0) {
+      console.log(
+        `Left out ${String(info.excluded.length)} case(s) without a license; cases in this file: ${casesPerCategory(run.cases)}.`,
+      );
+    }
     console.log(
-      `\nRe-graded ${String(info.regraded)} of ${String(pending)}; ${String(info.stillUngraded)} still ungraded. Saved ${path.relative(process.cwd(), file)}`,
+      `\nGraded ${String(info.regraded)} of ${String(total)}; ${String(info.stillUngraded)} still ungraded. Saved ${path.relative(process.cwd(), file)} (the original is unchanged).`,
     );
     return reportProblems(
       runProblems(run.summary, { minPassRate: null, file: path.relative(process.cwd(), file) }),
     );
   } finally {
-    await conn?.close();
+    await resolver.close();
   }
 }
 

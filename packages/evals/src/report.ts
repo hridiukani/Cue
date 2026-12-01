@@ -62,7 +62,7 @@ export function formatRun(run: RunFile, style: Style = PLAIN): string {
   const lines: string[] = [];
   lines.push(style.bold(`Eval run ${meta.createdAt}`));
   lines.push(
-    `model ${meta.model} · prompt ${meta.promptVersion} · judge ${meta.judgeModel ?? 'none'} (${meta.judgeVersion}) · N=${String(meta.runsPerCase)} · ${commit}`,
+    `model ${meta.model} · prompt ${meta.promptVersion} · judge ${meta.judgeModel ?? 'none'}${meta.judgeModel !== null && meta.judgeEndpoint && meta.judgeEndpoint !== 'groq' ? ` via ${meta.judgeEndpoint}` : ''} (${meta.judgeVersion}) · N=${String(meta.runsPerCase)} · ${commit}`,
   );
   if (meta.judgeModel === null) {
     lines.push(
@@ -73,11 +73,22 @@ export function formatRun(run: RunFile, style: Style = PLAIN): string {
   }
   if (meta.rejudge) {
     const rj = meta.rejudge;
+    const what =
+      rj.mode === 'all'
+        ? `every line regraded by ${rj.judge?.model ?? '?'} (${rj.judge?.label ?? '?'}); no earlier verdict kept`
+        : `${String(rj.regraded)} ungraded line(s) filled in`;
     lines.push(
       style.yellow(
-        `Re-graded by pnpm eval rejudge from ${path.basename(rj.of.file)}: ${String(rj.regraded)} line(s) graded with judge settings ${judgeSettingsKey(rj.judgeSettings)}, from the saved model output (nothing regenerated).${rj.skipped.length > 0 ? ` ${String(rj.skipped.length)} case(s) skipped.` : ''}`,
+        `Re-graded by pnpm eval rejudge from ${path.basename(rj.of.file)}: ${what}, judge settings ${judgeSettingsKey(rj.judgeSettings)}, from the saved model output (nothing regenerated).${rj.skipped.length > 0 ? ` ${String(rj.skipped.length)} case(s) skipped.` : ''}${rj.rubricAccepted && rj.rubricAccepted.length > 0 ? ` Graded against today's rubric: ${rj.rubricAccepted.join(', ')}.` : ''}`,
       ),
     );
+    if (rj.excluded && rj.excluded.length > 0) {
+      lines.push(
+        style.yellow(
+          `Left out ${String(rj.excluded.length)} case(s) from datasets without a license (not sent to this judge): ${String(s.cases)} cases remain, so rates aren't comparable with runs over all cases.`,
+        ),
+      );
+    }
   }
   if (Object.keys(s.gradedBy).length > 1) {
     lines.push(

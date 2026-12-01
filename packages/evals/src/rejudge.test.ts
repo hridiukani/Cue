@@ -1,10 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { JUDGE_PINNED } from './config';
+import { JUDGE_PINNED, judgeProfile } from './config';
 import { parseCases, rubricHash } from './cases';
 import { fakeRunFile } from './fixtures.test-helpers';
-import { type JudgeClient, JudgeHttpError, type RateLimitInfo, STANDARD_MUST_NOT } from './judge';
+import {
+  type JudgeClient,
+  JudgeHttpError,
+  JUDGE_VERSION,
+  type JudgeSettings,
+  type RateLimitInfo,
+  STANDARD_MUST_NOT,
+} from './judge';
 import { describeRateLimits, newRateLimitStats, recordRateLimit } from './rate-limits';
-import { type ResolveById, rejudgeRun } from './rejudge';
+import { isUnlicensedCase, type RejudgeOptions, type ResolveById, rejudgeRun } from './rejudge';
 import type { ResolvedCase } from './resolve';
 import { runFileName } from './results';
 import { JudgeGate } from './runner';
@@ -43,8 +50,8 @@ const verdictJson = (score: number) =>
   });
 
 class ScriptedJudge implements JudgeClient {
-  readonly model = 'openai/gpt-oss-120b';
-  readonly settings = JUDGE_PINNED.settings;
+  readonly model: string = 'openai/gpt-oss-120b';
+  readonly settings: JudgeSettings = JUDGE_PINNED.settings;
   readonly seen: string[] = [];
   constructor(private readonly answers: (string | Error)[]) {}
   complete(messages: { role: string; content: string }[]) {
@@ -231,6 +238,183 @@ describe('rejudgeRun', () => {
     const last = result.run.cases[0]?.runs[2];
     expect(last && isUngraded(last)).toBe(true);
     expect(last?.judgeError).toMatch(/tokens per day.*30\.0 min, more than the 15\.0 min allowed/);
+  });
+});
+
+class OtherJudge extends ScriptedJudge {
+  override readonly model = 'gemma3:27b';
+  override readonly settings = judgeProfile('self-hosted-ollama').settings;
+}
+
+const allOpts = (over: Partial<RejudgeOptions> = {}): RejudgeOptions => ({
+  mode: 'all',
+  judgeLabel: 'self-hosted-ollama',
+  excludeUnlicensed: false,
+  acceptRubricChange: new Set(),
+  ...over,
+});
+
+const realSalesCase = (runs: Partial<RunRecord>[]): CaseRecord => ({
+  ...caseWith(runs),
+  id: 'disengaged-realsales-1',
+  category: 'disengaged',
+  dataset: 'liva-ai/real-sales',
+  license: 'unspecified',
+});
+
+describe('rejudgeRun, every line (--all)', () => {
+  it('regrades every line with the new judge and keeps nothing from the old one', async () => {
+    const source = fakeRunFile([
+      caseWith([
+        {
+          ...graded('That price is a lot.', 5),
+          judgeUsage: { promptTokens: 9, completionTokens: 9, reasoningTokens: 9 },
+        },
+        ungraded('Is budget the only concern?'),
+        { shown: '', raw: '', words: 0 },
+        { error: 'model: timeout', shown: '', raw: '' },
+      ]),
+    ]);
+    const judge = new OtherJudge([verdictJson(3), verdictJson(4)]);
+    const { run, info } = await rejudgeRun(
+      { file: 'results/a.json', run: source },
+      resolveOk,
+      deps(judge),
+      allOpts(),
+    );
+    expect(judge.seen).toHaveLength(2); // both lines with text, including the one graded before
+    const after = run.cases[0]?.runs ?? [];
+    expect(after[0]).toMatchObject({
+      score: 3,
+      pass: false,
+      judgeSettings: judge.settings,
+      // Only this judge's tokens: the old judge's belong to the old file.
+      judgeUsage: { promptTokens: 1000, completionTokens: 120, reasoningTokens: 60 },
+    });
+    expect(after[1]).toMatchObject({ score: 4, pass: true });
+    // No line to grade: no judge fields at all.
+    expect(after[2]).toMatchObject({
+      verdict: null,
+      judgeSettings: null,
+      judgeUsage: null,
+      score: 1,
+    });
+    expect(after[3]).toMatchObject({
+      verdict: null,
+      judgeSettings: null,
+      pass: false,
+      score: null,
+    });
+    expect(run.summary.gradedBy).toEqual({ 'self-hosted-ollama: none/512 temp 0 seed 7': 2 });
+    expect(run.meta).toMatchObject({
+      judgeModel: 'gemma3:27b',
+      judgeEndpoint: 'self-hosted-ollama',
+      judgeVersion: JUDGE_VERSION,
+      judgeSettings: judge.settings,
+    });
+    expect(info).toMatchObject({
+      mode: 'all',
+      judge: { model: 'gemma3:27b', label: 'self-hosted-ollama' },
+      previousJudge: { model: 'openai/gpt-oss-120b', label: 'groq' },
+      regraded: 2,
+    });
+    expect(runFileName(run.meta)).toBe(
+      '20261119T120000Z_openai-gpt-oss-20b_suggest-v1_graded-by-gemma3-27b.json',
+    );
+    // The source object is untouched.
+    expect(source.cases[0]?.runs[0]?.score).toBe(5);
+  });
+
+  it('never records an endpoint address, only the model and the label', async () => {
+    const source = fakeRunFile([caseWith([ungraded('Fair point.')])], { judgeModel: null });
+    const { run } = await rejudgeRun(
+      { file: 'a.json', run: source },
+      resolveOk,
+      deps(new OtherJudge([verdictJson(4)])),
+      allOpts(),
+    );
+    // The only URL in a run file is the public pricing page.
+    const { pricing, ...meta } = run.meta;
+    expect(pricing.url).toMatch(/^https:\/\/console\.groq\.com\//);
+    expect(JSON.stringify({ ...run, meta })).not.toMatch(/https?:\/\/|11434|localhost/);
+  });
+
+  it('leaves out cases without a license for a non-Groq judge, and records them', async () => {
+    const source = fakeRunFile([caseWith([ungraded('a b c')]), realSalesCase([ungraded('d e f')])]);
+    const judge = new OtherJudge([verdictJson(4)]);
+    const { run, info } = await rejudgeRun(
+      { file: 'a.json', run: source },
+      resolveOk,
+      deps(judge),
+      allOpts({ excludeUnlicensed: true }),
+    );
+    expect(judge.seen).toHaveLength(1);
+    expect(judge.seen.join('\n')).not.toContain('d e f');
+    expect(run.cases.map((c) => c.id)).toEqual(['price-01']);
+    expect(run.summary.cases).toBe(1);
+    expect(info.excluded).toEqual([
+      {
+        caseId: 'disengaged-realsales-1',
+        category: 'disengaged',
+        reason: expect.stringMatching(/liva-ai\/real-sales has no stated license/) as unknown,
+      },
+    ]);
+  });
+
+  it("grades a case against today's rubric only when it is accepted, and records that", async () => {
+    const source = fakeRunFile([caseWith([graded('Fair point.', 5)], 'old-hash')]);
+    const refused = await rejudgeRun(
+      { file: 'a.json', run: source },
+      resolveOk,
+      deps(new OtherJudge([verdictJson(4)])),
+      allOpts(),
+    );
+    // Not accepted: left ungraded, and the old judge's verdict is gone too.
+    expect(refused.info.skipped[0]?.reason).toMatch(/rubric, playbook or window changed/);
+    expect(refused.run.cases[0]?.runs[0]).toMatchObject({ verdict: null, score: null });
+    expect(refused.run.summary.ungraded).toBe(1);
+
+    const accepted = await rejudgeRun(
+      { file: 'a.json', run: source },
+      resolveOk,
+      deps(new OtherJudge([verdictJson(4)])),
+      allOpts({ acceptRubricChange: new Set(['price-01']) }),
+    );
+    expect(accepted.info.rubricAccepted).toEqual(['price-01']);
+    expect(accepted.run.cases[0]?.rubricHash).toBe(rubricHash(resolved.case));
+    expect(accepted.run.cases[0]?.runs[0]).toMatchObject({ score: 4, pass: true });
+  });
+
+  it('refuses to fill in ungraded lines with a different judge (two judges in one file)', async () => {
+    const source = fakeRunFile([caseWith([graded('a', 5), ungraded('b')])]);
+    await expect(
+      rejudgeRun({ file: 'a.json', run: source }, resolveOk, deps(new OtherJudge([])), {
+        ...allOpts(),
+        mode: 'ungraded',
+      }),
+    ).rejects.toThrow(/would mix two judges in one file/);
+    // Same model, different endpoint: still a different judge.
+    await expect(
+      rejudgeRun({ file: 'a.json', run: source }, resolveOk, deps(new ScriptedJudge([])), {
+        ...allOpts(),
+        mode: 'ungraded',
+      }),
+    ).rejects.toThrow(/would mix two judges/);
+  });
+
+  it('refuses mode ungraded for a --no-judge file', async () => {
+    const source = fakeRunFile([caseWith([ungraded('b')])], { judgeModel: null });
+    await expect(
+      rejudgeRun({ file: 'a.json', run: source }, resolveOk, deps(new ScriptedJudge([]))),
+    ).rejects.toThrow(/no judge yet/);
+  });
+
+  it('spots a case without a license by its license or its dataset', () => {
+    expect(isUnlicensedCase({ dataset: 'liva-ai/real-sales', license: 'unspecified' })).toBe(true);
+    expect(isUnlicensedCase({ dataset: 'x', license: 'unspecified' })).toBe(true);
+    expect(isUnlicensedCase({ dataset: 'gwenshap/sales-transcripts', license: 'apache-2.0' })).toBe(
+      false,
+    );
   });
 });
 
