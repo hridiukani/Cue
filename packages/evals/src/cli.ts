@@ -138,8 +138,11 @@ rejudge options (always writes a NEW results file; the original is never changed
   --judge-model <id>      the judge model (for the separate endpoint: the JUDGE_MODEL it serves)
   --judge-profile <name>  ${Object.keys(JUDGE_PROFILES).join(' | ')} (src/config.ts JUDGE_PROFILES). A profile
                           other than groq never gets cases without a license (real-sales): they're left out.
-  --accept-rubric <id>    with --all: grade this case against today's rubric although it changed
-                          since the run (repeatable; recorded in the file)
+  --accept-rubric <id>    grade this case against today's rubric although it changed since the run
+                          (with --all, or for a case named with --case; repeatable; recorded)
+  --case <id>             regrade every line of this case with the run's own judge, leaving every
+                          other case exactly as it is (repeatable; not with --all)
+  --max-retries <n>       rate-limit retries per line (default 8)
   --judge-effort, --judge-max-tokens, --judge-interval   groq profile only, as for run
   --max-wait <s>          default ${String(REJUDGE_MAX_WAIT_S)} for groq (rejudge can afford to wait longer)
   --judge-concurrency <n> default 1
@@ -682,6 +685,8 @@ async function cmdRejudge(argv: string[]): Promise<number> {
       'judge-profile': { type: 'string' },
       all: { type: 'boolean', default: false },
       'accept-rubric': { type: 'string', multiple: true },
+      case: { type: 'string', multiple: true },
+      'max-retries': { type: 'string' },
       'judge-concurrency': { type: 'string' },
       'no-db': { type: 'boolean', default: false },
     },
@@ -702,9 +707,13 @@ async function cmdRejudge(argv: string[]): Promise<number> {
   // A --no-judge file has nothing to keep: every line is graded by the judge given.
   const all = values.all || previous === null;
   const acceptRubric = new Set(values['accept-rubric'] ?? []);
-  if (acceptRubric.size > 0 && !all) {
-    throw new Error('--accept-rubric only applies with --all (every line regraded by one judge).');
+  const regradeCases = new Set(values.case ?? []);
+  if (regradeCases.size > 0 && all) {
+    throw new Error(
+      "--case regrades named cases with the run's own judge; it does not combine with --all.",
+    );
   }
+  const maxRetries = positiveInt(values['max-retries'], '--max-retries', DEFAULT_MAX_RETRIES);
   let judgeModel: string;
   let profile: JudgeProfile;
   if (all) {
@@ -739,12 +748,19 @@ async function cmdRejudge(argv: string[]): Promise<number> {
     judgeLabel: profile.name,
     excludeUnlicensed,
     acceptRubricChange: acceptRubric,
+    regradeCases,
   };
 
   const lines = source.cases.flatMap((c) => c.runs);
+  const hasLine = (r: (typeof lines)[number]) => r.error === null && r.shown !== '';
   const pending = all
-    ? lines.filter((r) => r.error === null && r.shown !== '').length
-    : lines.filter((r) => isUngraded(r)).length;
+    ? lines.filter(hasLine).length
+    : regradeCases.size > 0
+      ? source.cases
+          .filter((c) => regradeCases.has(c.id))
+          .flatMap((c) => c.runs)
+          .filter(hasLine).length
+      : lines.filter((r) => isUngraded(r)).length;
   console.log(
     `${path.basename(sourceFile)}: model ${source.meta.model}, prompt ${source.meta.promptVersion}, ${String(source.summary.runs)} runs, judge ${previous ? `${previous.model} (${previous.label})` : 'none (--no-judge)'}.`,
   );
@@ -754,7 +770,7 @@ async function cmdRejudge(argv: string[]): Promise<number> {
   }
   // Only the model and the profile label: never the endpoint's address.
   console.log(
-    `${all ? 'Regrading EVERY line' : `Grading the ${String(pending)} ungraded line(s)`} with ${judgeModel} (profile ${profile.name}: ${judgeSettingsKey(judgeOpts.settings)}), ${judgeOpts.intervalMs > 0 ? `one call every ${String(judgeOpts.intervalMs / 1000)} s` : 'no spacing'}, waiting out retry-after up to ${String(judgeOpts.maxWaitMs / 1000)} s.`,
+    `${all ? 'Regrading EVERY line' : regradeCases.size > 0 ? `Regrading the ${String(pending)} line(s) of ${[...regradeCases].join(', ')} (every other case unchanged)` : `Grading the ${String(pending)} ungraded line(s)`} with ${judgeModel} (profile ${profile.name}: ${judgeSettingsKey(judgeOpts.settings)}), ${judgeOpts.intervalMs > 0 ? `one call every ${String(judgeOpts.intervalMs / 1000)} s` : 'no spacing'}, waiting out retry-after up to ${String(judgeOpts.maxWaitMs / 1000)} s.`,
   );
   if (excludeUnlicensed) {
     const kept = source.cases.filter((c) => !isUnlicensedCase(c));
@@ -783,6 +799,7 @@ async function cmdRejudge(argv: string[]): Promise<number> {
         judge,
         gate: new JudgeGate(judgeConcurrency, judgeOpts.intervalMs, { now, sleep }),
         maxWaitMs: judgeOpts.maxWaitMs,
+        maxRetries,
         onRateLimited: rateLimitProgress(rateLimits),
         createdAt: () => new Date().toISOString(),
         git: await gitInfo(REPO_ROOT),

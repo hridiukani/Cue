@@ -418,6 +418,93 @@ describe('rejudgeRun, every line (--all)', () => {
   });
 });
 
+describe('rejudgeRun, named cases only (--case)', () => {
+  const caseOpts = (ids: string[], accept: string[] = []): RejudgeOptions => ({
+    mode: 'ungraded',
+    judgeLabel: 'groq',
+    excludeUnlicensed: false,
+    acceptRubricChange: new Set(accept),
+    regradeCases: new Set(ids),
+  });
+  const otherCase = (): CaseRecord => ({
+    ...caseWith([graded('Keep me.', 2), ungraded('Leave me ungraded.')]),
+    id: 'other-01',
+  });
+
+  it("regrades every line of the named case against today's rubric and leaves every other case as it was", async () => {
+    const source = fakeRunFile([
+      caseWith([graded('One.', 5), graded('Two.', 5), ungraded('Three.')], 'old-hash'),
+      otherCase(),
+    ]);
+    const judge = new ScriptedJudge([verdictJson(3), verdictJson(4), verdictJson(2)]);
+    const { run, info } = await rejudgeRun(
+      { file: 'v1.json', run: source },
+      resolveOk,
+      deps(judge),
+      caseOpts(['price-01'], ['price-01']),
+    );
+    expect(judge.seen).toHaveLength(3); // all three lines of price-01, none of other-01
+    expect(run.cases[0]?.runs.map((r) => r.score)).toEqual([3, 4, 2]);
+    expect(run.cases[0]?.runs.every((r) => r.judgeSettings === JUDGE_PINNED.settings)).toBe(true);
+    expect(run.cases[0]?.rubricHash).toBe(rubricHash(resolved.case));
+    expect(run.cases[1]).toEqual(source.cases[1]); // untouched, its ungraded line included
+    expect(run.meta.judgeModel).toBe(source.meta.judgeModel); // still one judge
+    expect(info).toMatchObject({
+      mode: 'ungraded',
+      regradedCases: ['price-01'],
+      rubricAccepted: ['price-01'],
+      regraded: 3,
+    });
+    expect(runFileName(run.meta)).toMatch(/_rejudged\.json$/);
+  });
+
+  it('refuses a different judge, a rubric change for a case not regraded, an unknown case, and --all', async () => {
+    const source = fakeRunFile([caseWith([graded('One.', 5)], 'old-hash'), otherCase()]);
+    await expect(
+      rejudgeRun({ file: 'a.json', run: source }, resolveOk, deps(new OtherJudge([])), {
+        ...caseOpts(['price-01'], ['price-01']),
+        judgeLabel: 'self-hosted-ollama',
+      }),
+    ).rejects.toThrow(/would mix two judges/);
+    await expect(
+      rejudgeRun(
+        { file: 'a.json', run: source },
+        resolveOk,
+        deps(new ScriptedJudge([])),
+        caseOpts(['other-01'], ['price-01']),
+      ),
+    ).rejects.toThrow(/would mix two rubrics in it: price-01/);
+    await expect(
+      rejudgeRun(
+        { file: 'a.json', run: source },
+        resolveOk,
+        deps(new ScriptedJudge([])),
+        caseOpts(['nope']),
+      ),
+    ).rejects.toThrow(/no such case in this run: nope/);
+    await expect(
+      rejudgeRun({ file: 'a.json', run: source }, resolveOk, deps(new OtherJudge([])), {
+        ...allOpts(),
+        regradeCases: new Set(['price-01']),
+      }),
+    ).rejects.toThrow(/not to --all/);
+  });
+
+  it('without the rubric accepted, a changed case is skipped and keeps its verdicts', async () => {
+    const source = fakeRunFile([caseWith([graded('One.', 5)], 'old-hash')]);
+    const judge = new ScriptedJudge([verdictJson(3)]);
+    const { run, info } = await rejudgeRun(
+      { file: 'a.json', run: source },
+      resolveOk,
+      deps(judge),
+      caseOpts(['price-01']),
+    );
+    expect(judge.seen).toHaveLength(0);
+    expect(info.skipped[0]?.caseId).toBe('price-01');
+    expect(run.cases[0]?.runs[0]?.score).toBe(5);
+  });
+});
+
 describe('rate limit stats', () => {
   it('counts 429s by limit and keeps the last provider message', () => {
     const stats = newRateLimitStats();

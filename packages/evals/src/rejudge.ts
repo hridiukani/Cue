@@ -56,6 +56,8 @@ export interface RejudgeInfo {
   excluded?: { caseId: string; category: string; reason: string }[];
   /** Cases graded against today's rubric although it changed since generation (acceptRubricChange). */
   rubricAccepted?: string[];
+  /** --case: the only cases whose lines were regraded (every other case is as it was). */
+  regradedCases?: string[];
   git: RunMeta['git'];
 }
 
@@ -75,8 +77,17 @@ export interface RejudgeOptions {
   judgeLabel: string;
   /** Leave out cases from datasets without a license (any judge not on Groq). */
   excludeUnlicensed: boolean;
-  /** Mode all only: case ids to grade against today's rubric although it changed since the run. */
+  /**
+   * Case ids to grade against today's rubric although it changed since the
+   * run. Mode all, or mode ungraded for cases listed in regradeCases.
+   */
   acceptRubricChange: ReadonlySet<string>;
+  /**
+   * Mode ungraded only (--case): regrade EVERY line of these cases with the
+   * run's own judge and leave every other case exactly as it is. Missing or
+   * empty = fill in the ungraded lines of every case.
+   */
+  regradeCases?: ReadonlySet<string>;
 }
 
 export const DEFAULT_REJUDGE_OPTIONS: RejudgeOptions = {
@@ -145,6 +156,9 @@ export async function rejudgeRun(
   opts: RejudgeOptions = DEFAULT_REJUDGE_OPTIONS,
 ): Promise<{ run: RunFile; info: RejudgeInfo; lastRateLimit: RateLimitInfo | null }> {
   const all = opts.mode === 'all';
+  const regrade = opts.regradeCases ?? new Set<string>();
+  /** Every line with text is graded: mode all, or a case named with --case. */
+  const regradesAll = (id: string) => all || regrade.has(id);
   const previousJudge = runJudge(source.run.meta);
   if (!all) {
     // Filling in lines with another judge would leave two judges in one file.
@@ -156,9 +170,18 @@ export async function rejudgeRun(
         `this run was graded by ${previousJudge.model} (${previousJudge.label}); filling in its ungraded lines with ${deps.judge.model} (${opts.judgeLabel}) would mix two judges in one file. Regrade every line instead (--all).`,
       );
     }
-    if (opts.acceptRubricChange.size > 0 || opts.excludeUnlicensed) {
-      throw new Error('accepting rubric changes and excluding cases need mode all');
+    if (opts.excludeUnlicensed) throw new Error('excluding cases needs mode all');
+    const notRegraded = [...opts.acceptRubricChange].filter((id) => !regrade.has(id));
+    if (notRegraded.length > 0) {
+      throw new Error(
+        `accepting a rubric change without regrading every line of the case would mix two rubrics in it: ${notRegraded.join(', ')} (name it with --case, or use --all)`,
+      );
     }
+    const known = new Set(source.run.cases.map((c) => c.id));
+    const unknown = [...regrade].filter((id) => !known.has(id));
+    if (unknown.length > 0) throw new Error(`no such case in this run: ${unknown.join(', ')}`);
+  } else if (regrade.size > 0) {
+    throw new Error('--case applies to filling in a run with its own judge, not to --all');
   }
   const skipped: RejudgeInfo['skipped'] = [];
   const excluded: NonNullable<RejudgeInfo['excluded']> = [];
@@ -175,7 +198,11 @@ export async function rejudgeRun(
       });
       continue;
     }
-    const pending = all ? c.runs : c.runs.filter((r) => isUngraded(r));
+    if (!all && regrade.size > 0 && !regrade.has(c.id)) {
+      cases.push(c); // --case: every other case stays exactly as it was
+      continue;
+    }
+    const pending = regradesAll(c.id) ? c.runs : c.runs.filter((r) => isUngraded(r));
     if (pending.length === 0) {
       cases.push(c);
       continue;
@@ -184,7 +211,7 @@ export async function rejudgeRun(
     let hash = c.rubricHash;
     let reason: string | null = r.ok ? null : r.reason;
     if (r.ok && rubricHash(r.resolved.case) !== c.rubricHash) {
-      if (all && opts.acceptRubricChange.has(c.id)) {
+      if (regradesAll(c.id) && opts.acceptRubricChange.has(c.id)) {
         hash = rubricHash(r.resolved.case);
         rubricAccepted.push(c.id);
       } else {
@@ -208,7 +235,9 @@ export async function rejudgeRun(
     }
     const runs: RunRecord[] = [];
     for (const run of c.runs) {
-      const needsJudge = all ? run.error === null && run.shown !== '' : isUngraded(run);
+      const needsJudge = regradesAll(c.id)
+        ? run.error === null && run.shown !== ''
+        : isUngraded(run);
       if (!needsJudge) {
         runs.push(all ? withoutVerdict(run, null) : run);
         continue;
@@ -252,7 +281,9 @@ export async function rejudgeRun(
     regraded,
     stillUngraded,
     skipped,
-    ...(all ? { excluded, rubricAccepted } : {}),
+    ...(all ? { excluded } : {}),
+    ...(rubricAccepted.length > 0 || all ? { rubricAccepted } : {}),
+    ...(regrade.size > 0 ? { regradedCases: [...regrade] } : {}),
     git: deps.git,
   };
   const meta: RunMeta = {
