@@ -23,6 +23,69 @@ describe('loadConfig', () => {
         baseUrl: 'https://api.groq.com/openai/v1',
       },
       suggestions: { firstTokenTimeoutMs: 1500, totalTimeoutMs: 5000 },
+      stt: null,
+    });
+  });
+
+  describe('speech-to-text spike flag', () => {
+    it('is off by default, and off means no STT config at all', () => {
+      expect(loadConfig(REQUIRED).stt).toBeNull();
+      expect(loadConfig({ ...REQUIRED, CUE_STT_PROVIDER: 'off' }).stt).toBeNull();
+    });
+
+    it('refuses anything but off in production', () => {
+      for (const provider of ['local', 'deepgram']) {
+        expect(() =>
+          loadConfig({
+            ...REQUIRED,
+            NODE_ENV: 'production',
+            CUE_STT_PROVIDER: provider,
+            DEEPGRAM_API_KEY: 'dg_x',
+          }),
+        ).toThrow(/must be off in production/);
+      }
+      expect(
+        loadConfig({ ...REQUIRED, NODE_ENV: 'production', CUE_STT_PROVIDER: 'off' }).stt,
+      ).toBeNull();
+    });
+
+    it('rejects an unknown provider', () => {
+      expect(() => loadConfig({ ...REQUIRED, CUE_STT_PROVIDER: 'assemblyai' })).toThrow(
+        /CUE_STT_PROVIDER/,
+      );
+    });
+
+    it('requires a Deepgram key for deepgram, and treats it as a cloud provider', () => {
+      expect(() => loadConfig({ ...REQUIRED, CUE_STT_PROVIDER: 'deepgram' })).toThrow(
+        /DEEPGRAM_API_KEY/,
+      );
+      const stt = loadConfig({
+        ...REQUIRED,
+        CUE_STT_PROVIDER: 'deepgram',
+        DEEPGRAM_API_KEY: 'dg_x',
+        STT_DEEPGRAM_ENDPOINTING_MS: '800',
+      }).stt;
+      expect(stt).toMatchObject({
+        provider: 'deepgram',
+        cloud: true,
+        variant: 'clean',
+        deepgram: { apiKey: 'dg_x', model: 'nova-3', endpointingMs: 800 },
+      });
+    });
+
+    it('treats only local as on-machine', () => {
+      const stt = loadConfig({
+        ...REQUIRED,
+        CUE_STT_PROVIDER: 'local',
+        STT_LOCAL_RULE2_S: '0.4',
+        STT_AUDIO_VARIANT: 'degraded',
+      }).stt;
+      expect(stt).toMatchObject({
+        provider: 'local',
+        cloud: false,
+        variant: 'degraded',
+        local: { rule2MinTrailingSilenceS: 0.4 },
+      });
     });
   });
 
