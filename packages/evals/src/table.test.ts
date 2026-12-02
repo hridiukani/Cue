@@ -95,5 +95,11 @@ describe('buildTable', () => {
     expect(t).toContain(NO_CLEAR_DIFFERENCE);
     expect(t).toMatch(/\| Pass rate \(graded lines\) \| 33\.3% \(2\/6\) \| 83\.3% \(5\/6\) \|/);
     expect(t).toMatch(/\| Lines over 20 words \| 0 \| 0 \|/);
+    // Case-level counts next to every category's pass rates.
+    expect(t).toContain('v1 → v2 cases ↑ / ↓ / = (p)');
+    expect(t).toMatch(/\| competitor \| tuned on these cases \|[^\n]*\| 1 \/ 0 \/ 0 \(1\.000\) \|/);
+    expect(t).toMatch(
+      /\| price_objection \| regression check \|[^\n]*\| 0 \/ 0 \/ 1 \(1\.000\) \|/,
+    );
   });
 });

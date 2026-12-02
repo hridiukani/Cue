@@ -182,21 +182,6 @@ export function buildTable(
   const categories = [...new Set(versions.flatMap((v) => v.run.cases.map((c) => c.category)))].sort(
     (x, y) => (x === tuned ? -1 : y === tuned ? 1 : x.localeCompare(y)),
   );
-  head(['Category', 'Role', ...versions.map((v) => v.label), 'would_skip_in_production']);
-  for (const cat of categories) {
-    const cells = versions.map((v) => {
-      const c = counts(v.run.cases.filter((x) => x.category === cat));
-      return `${pct(c.passes, c.graded)} (${String(c.passes)}/${String(c.graded)})`;
-    });
-    const skip = versions
-      .map((v) => String(v.run.summary.byCategory[cat]?.wouldSkipInProduction ?? '–'))
-      .join(' / ');
-    out.push(
-      `| ${cat} | ${cat === tuned ? 'tuned on these cases' : 'regression check'} | ${cells.join(' | ')} | ${skip} |`,
-    );
-  }
-  out.push('');
-
   const pairs: [Version, Version][] = [];
   for (let i = 0; i < versions.length; i++)
     for (let j = i + 1; j < versions.length; j++) {
@@ -204,6 +189,34 @@ export function buildTable(
       const b = versions[j];
       if (a && b) pairs.push([a, b]);
     }
+  // Case-level counts next to every pass rate: improved / worse / tied (sign test p).
+  head([
+    'Category',
+    'Role',
+    ...versions.map((v) => v.label),
+    ...pairs.map(([a, b]) => `${a.label} → ${b.label} cases ↑ / ↓ / = (p)`),
+    'would_skip_in_production',
+  ]);
+  for (const cat of categories) {
+    const inCat = (v: Version) => v.run.cases.filter((x) => x.category === cat);
+    const cells = versions.map((v) => {
+      const c = counts(inCat(v));
+      return `${pct(c.passes, c.graded)} (${String(c.passes)}/${String(c.graded)})`;
+    });
+    const caseCells = pairs.map(([a, b]) => {
+      const t = pairTest(cat, inCat(a), inCat(b));
+      return `${String(t.improved)} / ${String(t.worse)} / ${String(t.tied)} (${p3(t.signP)})`;
+    });
+    // A property of the case, not the version: the first file that records it (older files don't).
+    const skip = versions
+      .map((v) => v.run.summary.byCategory[cat]?.wouldSkipInProduction)
+      .find((x) => x !== null && x !== undefined);
+    out.push(
+      `| ${cat} | ${cat === tuned ? 'tuned on these cases' : 'regression check'} | ${cells.join(' | ')} | ${caseCells.join(' | ')} | ${skip === undefined ? '–' : String(skip)} |`,
+    );
+  }
+  out.push('');
+
   head([
     'Comparison',
     'Scope',
