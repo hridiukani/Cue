@@ -6,6 +6,7 @@
   "description": "Time-boxed speech-to-text spike. Outside the pnpm workspace on purpose: its native and vendor dependencies must never reach the deployed build (Render installs the whole workspace).",
   "scripts": {
     "synth": "tsx src/synth.ts",
+    "offline-check": "tsx src/offline-check.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
