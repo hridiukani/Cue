@@ -7,15 +7,18 @@
   "scripts": {
     "synth": "tsx src/synth.ts",
     "offline-check": "tsx src/offline-check.ts",
+    "harness": "tsx src/harness.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
     "postgres": "^4.1.1",
     "sherpa-onnx-node": "1.13.8",
+    "ws": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^20.19.43",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.23.15",
     "typescript": "~6.0.3"
   }

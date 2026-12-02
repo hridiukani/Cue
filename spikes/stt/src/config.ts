@@ -10,6 +10,10 @@ const EnvSchema = z.object({
   BLOB_STORE_DIR: z.string().default(path.join(repoRoot, 'data', 'blobs')),
   STT_MODELS_DIR: z.string().default(path.join(repoRoot, 'data', 'models')),
   STT_RESULTS_DIR: z.string().default(path.join(repoRoot, 'data', 'stt-spike')),
+  DEEPGRAM_API_KEY: z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v.trim() === '' ? undefined : v.trim())),
 });
 
 export interface SpikeConfig {
@@ -18,12 +22,23 @@ export interface SpikeConfig {
   blobDir: string;
   modelsDir: string;
   resultsDir: string;
+  deepgramApiKey: string | undefined;
+}
+
+/** Load the repo-root .env into process.env if it exists. Real env vars win. */
+function loadEnvFileIfPresent(): void {
+  try {
+    process.loadEnvFile(path.join(repoRoot, '.env'));
+  } catch {
+    // No .env: use the real environment only.
+  }
 }
 
 /** The only place the spike reads env. */
 export function loadSpikeConfig(
   env: Record<string, string | undefined> = process.env,
 ): SpikeConfig {
+  if (env === process.env) loadEnvFileIfPresent();
   const e = EnvSchema.parse(env);
   return {
     repoRoot,
@@ -31,6 +46,7 @@ export function loadSpikeConfig(
     blobDir: path.resolve(e.BLOB_STORE_DIR),
     modelsDir: path.resolve(e.STT_MODELS_DIR),
     resultsDir: path.resolve(e.STT_RESULTS_DIR),
+    deepgramApiKey: e.DEEPGRAM_API_KEY,
   };
 }
 
