@@ -73,6 +73,7 @@ import {
   type RunnerDeps,
 } from './runner';
 import { isUngraded, scoreRun } from './scoring';
+import { buildTable, type Version } from './table';
 import { runProblems, summarizeCase, summarizeRun } from './summary';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -88,6 +89,7 @@ const USAGE = `Usage:
   pnpm eval rejudge <run>            grade a saved run's lines into a new file (nothing regenerated)
   pnpm eval judge-check [options]    test a judge endpoint: one verdict call + a truncation test
   pnpm eval calibrate <run>... [opts] regrade graded runs with another judge and measure agreement
+  pnpm eval table <run> <run>...     compare graded runs in one Markdown table, with noise tests
   pnpm eval compare <A> <B>          diff two saved runs (B = after)
   pnpm eval candidates [options]     scan imported calls for candidate moments
   pnpm eval cases                    validate dataset/cases.jsonl and summarise it
@@ -146,6 +148,10 @@ rejudge options (always writes a NEW results file; the original is never changed
   --judge-effort, --judge-max-tokens, --judge-interval   groq profile only, as for run
   --max-wait <s>          default ${String(REJUDGE_MAX_WAIT_S)} for groq (rejudge can afford to wait longer)
   --judge-concurrency <n> default 1
+
+table options (every run must be graded by the same judge model and endpoint):
+  --label <name>          one per run, in order (default: each run's prompt version)
+  --markdown <file>       also append the table here
 
 calibrate options (new files only; the graded runs are never changed):
   <run>...                graded runs to calibrate against (their judge is the reference)
@@ -1097,6 +1103,50 @@ async function cmdCalibrate(argv: string[]): Promise<number> {
   }
 }
 
+// ------------------------------------------------------------------ table
+
+async function cmdTable(argv: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    options: {
+      label: { type: 'string', multiple: true },
+      markdown: { type: 'string' },
+    },
+    allowPositionals: true,
+    strict: true,
+  });
+  if (positionals.length < 2) {
+    throw new Error('Usage: pnpm eval table <run> <run> [...] [--label v1 --label v2 ...]');
+  }
+  const labels = values.label ?? [];
+  if (labels.length > 0 && labels.length !== positionals.length) {
+    throw new Error('Give one --label per run, in the same order, or none.');
+  }
+  const config = loadEvalConfig();
+  const versions: Version[] = [];
+  for (const [i, ref] of positionals.entries()) {
+    const file = await resolveRunRef(
+      RESULTS_DIR,
+      ref.endsWith('.json') ? path.resolve(config.invocationDir, ref) : ref,
+    );
+    const run = await loadRun(file);
+    versions.push({ label: labels[i] ?? run.meta.promptVersion, file, run });
+  }
+  const table = buildTable(versions);
+  console.log(`Runs: ${versions.map((v) => `${v.label} = ${path.basename(v.file)}`).join('; ')}
+`);
+  console.log(table);
+  if (values.markdown) {
+    await appendFile(
+      path.resolve(config.invocationDir, values.markdown),
+      `${table}
+`,
+      'utf8',
+    );
+  }
+  return 0;
+}
+
 // ------------------------------------------------------------------ judge-check
 
 async function cmdJudgeCheck(argv: string[]): Promise<number> {
@@ -1278,6 +1328,8 @@ async function main(): Promise<number> {
       return cmdJudgeCheck(rest);
     case 'calibrate':
       return cmdCalibrate(rest);
+    case 'table':
+      return cmdTable(rest);
     case 'checks':
       return cmdChecks(rest);
     case 'compare':
