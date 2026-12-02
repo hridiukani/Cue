@@ -20,6 +20,9 @@ export default defineConfig(
       '.agents/**',
       '.claude/skills/**',
       'brag-output/**',
+      // The STT spike lives outside the pnpm workspace with its own dependencies (spikes/stt/README.md),
+      // so CI doesn't have its node_modules. It is type-checked with `npm run typecheck` there.
+      'spikes/**',
     ],
   },
   js.configs.recommended,

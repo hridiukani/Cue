@@ -9,3 +9,5 @@ CLAUDE.md
 .agents
 .claude/skills
 brag-output
+# the STT spike's own npm lockfile (spikes/stt/README.md)
+spikes/stt/package-lock.json
