@@ -8,6 +8,7 @@
     "synth": "tsx src/synth.ts",
     "offline-check": "tsx src/offline-check.ts",
     "harness": "tsx src/harness.ts",
+    "degraded-check": "tsx src/degraded-check.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {

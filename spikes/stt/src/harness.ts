@@ -172,6 +172,7 @@ async function runJob({ call, variant }: Job): Promise<JobResult> {
 // Run jobs with bounded concurrency, interleaving variants so both see the same conditions.
 const jobs: Job[] = callIds.flatMap((call) => variants.map((variant) => ({ call, variant })));
 const results: JobResult[] = [];
+const failures: { call: string; variant: AudioVariant; error: string }[] = [];
 const loop = monitorEventLoopDelay({ resolution: 10 });
 loop.enable();
 const started = Date.now();
@@ -184,7 +185,15 @@ await Promise.all(
   Array.from({ length: Math.min(concurrency, jobs.length) }, async () => {
     while (next < jobs.length) {
       const job = jobs[next++];
-      if (job) results.push(await runJob(job));
+      if (!job) continue;
+      try {
+        results.push(await runJob(job));
+      } catch (err) {
+        // One failed job (e.g. a dropped stream) is recorded, not fatal: it is left out of the stats.
+        const error = err instanceof Error ? err.message : String(err);
+        failures.push({ ...job, error });
+        console.log(`  FAILED ${job.call} ${job.variant}: ${error}`);
+      }
     }
   }),
 );
@@ -290,6 +299,11 @@ const summary = {
     max: loop.max / 1e6,
   },
   variants: summaries,
+  failures,
+  providerDiagnostics:
+    'diagnostics' in providerInstance && typeof providerInstance.diagnostics === 'function'
+      ? (providerInstance.diagnostics as () => unknown)()
+      : null,
   pairedDegradedMinusClean: paired,
 };
 writeFileSync(`${base}.summary.json`, `${JSON.stringify(summary, null, 2)}\n`);
@@ -310,6 +324,12 @@ for (const s of summaries) {
       `${pct(s.werNormalized).padStart(8)} | ${f(s.sendLatenessMs.p95)}/${f(s.sendLatenessMs.max)}`,
   );
   console.log(`         ended via: ${JSON.stringify(s.via)}`);
+}
+if (failures.length > 0) {
+  console.log(`FAILED jobs (left out of the stats): ${failures.length}`);
+}
+if (summary.providerDiagnostics) {
+  console.log(`provider diagnostics: ${JSON.stringify(summary.providerDiagnostics)}`);
 }
 if (paired) {
   console.log(

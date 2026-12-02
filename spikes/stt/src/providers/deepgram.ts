@@ -46,9 +46,26 @@ export interface DeepgramOptions {
  * Turn text: is_final segments are accumulated; the turn ends (our "final") on
  * speech_final, or on UtteranceEnd if speech_final never came.
  */
-export function createDeepgramProvider(opts: DeepgramOptions): SttProvider {
+/**
+ * Bytes queued in the socket but not yet sent, sampled after every send. A
+ * growing backlog means the uplink can't keep up: audio reaches Deepgram late,
+ * which inflates measured endpointing (and can starve a stream until Deepgram
+ * times it out). The harness reports it so a contaminated run is visible.
+ */
+export interface DeepgramDiagnostics {
+  maxBufferedBytes: number;
+  /** Sends that found more than 100 ms of audio (3.2 kB) still queued. */
+  backloggedSends: number;
+  sends: number;
+}
+
+export function createDeepgramProvider(
+  opts: DeepgramOptions,
+): SttProvider & { diagnostics(): DeepgramDiagnostics } {
   const utteranceEndMs = opts.utteranceEndMs ?? 1000;
+  const diag: DeepgramDiagnostics = { maxBufferedBytes: 0, backloggedSends: 0, sends: 0 };
   return {
+    diagnostics: () => ({ ...diag }),
     name: `deepgram ${opts.model} (cloud)`,
     settings: `endpointing=${opts.endpointingMs}ms, utterance_end_ms=${utteranceEndMs}`,
     open: ({ sampleRate, label, onResult, onError }) =>
@@ -98,6 +115,9 @@ export function createDeepgramProvider(opts: DeepgramOptions): SttProvider {
               }
               ws.send(buf);
               lastAudioAt = Date.now();
+              diag.sends++;
+              diag.maxBufferedBytes = Math.max(diag.maxBufferedBytes, ws.bufferedAmount);
+              if (ws.bufferedAmount > (sampleRate * 2) / 10) diag.backloggedSends++;
             },
             close: async () => {
               if (!closing) {
