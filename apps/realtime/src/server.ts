@@ -37,10 +37,22 @@ export function buildServer(config: RealtimeConfig, deps: ServerDeps): RealtimeS
         ? new GroqClient({ apiKey: config.groq.apiKey, baseUrl: config.groq.baseUrl })
         : null;
   if (!llm) app.log.warn('GROQ_API_KEY is not set: replays run without suggestions');
-  const manager = new SessionManager(deps.db, clock, app.log, {
-    llm,
-    config: { model: config.groq.model, ...config.suggestions },
-  });
+  const manager = new SessionManager(
+    deps.db,
+    clock,
+    app.log,
+    {
+      llm,
+      config: { model: config.groq.model, ...config.suggestions },
+    },
+    config.stt,
+  );
+  if (config.stt) {
+    app.log.warn(
+      { provider: config.stt.provider, variant: config.stt.variant },
+      'speech-to-text spike is ON: recordings with synthetic audio replay through SttSource',
+    );
+  }
   const verifier = new TicketVerifier(config.ticketSecret, clock);
   const sockets = new Set<SocketLike>();
 

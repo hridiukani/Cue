@@ -17,8 +17,15 @@ import {
   updateSessionPosition,
 } from '@cue/db';
 import type { Speed } from '@cue/shared';
+import { appendFile, mkdir } from 'node:fs/promises';
+import path from 'node:path';
 import type { Clock, TimerHandle } from '../clock';
-import { TranscriptSource } from '../sources/transcript-source';
+import type { SttConfig } from '../config';
+import { SttSource, type SttFinalMeasurement } from '../sources/stt-source';
+import { loadSttProvider, type SttProvider } from '../sources/stt/provider';
+import { SYNTHETIC_AUDIO_LABEL } from '../sources/stt/synthetic-audio';
+import { loadSyntheticCall } from '../sources/stt/synthetic-store';
+import { TranscriptSource, type TimedUtterance } from '../sources/transcript-source';
 import {
   DEFAULT_SUGGESTION_CONFIG,
   type SuggestionConfig,
@@ -60,6 +67,7 @@ export interface SuggestionDeps {
 export class SessionManager {
   private readonly active = new Map<string, { session: ReplaySession; userId: string }>();
   private sweepTimer: TimerHandle | null = null;
+  private sttProvider: Promise<SttProvider> | null = null;
 
   constructor(
     private readonly db: Db,
@@ -69,6 +77,8 @@ export class SessionManager {
       llm: null,
       config: { model: 'none', firstTokenTimeoutMs: 1500, totalTimeoutMs: 5000 },
     },
+    /** Speech-to-text spike; null (the default, CUE_STT_PROVIDER=off) = transcript replay only. */
+    private readonly stt: SttConfig | null = null,
   ) {}
 
   private storeFor(userId: string, callId: string): SessionStore {
@@ -111,7 +121,7 @@ export class SessionManager {
         }
       : null;
 
-    const source = new TranscriptSource(utterances, this.clock);
+    const source = await this.sourceFor(recording, utterances);
     const { llm, config } = this.suggestions;
     const session = new ReplaySession(
       {
@@ -161,6 +171,67 @@ export class SessionManager {
     );
     this.active.set(callId, { session, userId });
     return session;
+  }
+
+  /**
+   * The transcript replay, unless the speech-to-text spike is on AND this
+   * recording has synthetic audio. With the flag off this is always the
+   * transcript, exactly as before.
+   */
+  private async sourceFor(
+    recording: { id: string; datasetId: string; externalId: string },
+    utterances: readonly TimedUtterance[],
+  ): Promise<TranscriptSource | SttSource> {
+    const stt = this.stt;
+    if (!stt) return new TranscriptSource(utterances, this.clock);
+    try {
+      const call = await loadSyntheticCall(stt.blobDir, recording, stt.variant);
+      if (!call) return new TranscriptSource(utterances, this.clock);
+      const provider = await (this.sttProvider ??= loadSttProvider(stt));
+      return await SttSource.create({
+        ...call,
+        variant: stt.variant,
+        provider,
+        cloud: stt.cloud,
+        blobDir: stt.blobDir,
+        clock: this.clock,
+        onMeasurement: (m) => void this.recordSttMeasurement(stt, provider, recording, m),
+      });
+    } catch (err) {
+      this.log.error(
+        { err, recordingId: recording.id },
+        'speech-to-text source unavailable; replaying the transcript instead',
+      );
+      return new TranscriptSource(utterances, this.clock);
+    }
+  }
+
+  /** Endpointing measurements go to a gitignored results file, never the database. */
+  private async recordSttMeasurement(
+    stt: SttConfig,
+    provider: SttProvider,
+    recording: { id: string; externalId: string },
+    m: SttFinalMeasurement,
+  ): Promise<void> {
+    try {
+      await mkdir(stt.resultsDir, { recursive: true });
+      const row = {
+        label: SYNTHETIC_AUDIO_LABEL,
+        provider: provider.name,
+        settings: provider.settings,
+        variant: stt.variant,
+        recordingId: recording.id,
+        externalId: recording.externalId,
+        ...m,
+      };
+      await appendFile(
+        path.join(stt.resultsDir, 'server-measurements.jsonl'),
+        `${JSON.stringify(row)}
+`,
+      );
+    } catch (err) {
+      this.log.warn({ err }, 'could not write the speech-to-text measurement');
+    }
   }
 
   /** New replay of a recording (a new `calls` row owned by the user). */
