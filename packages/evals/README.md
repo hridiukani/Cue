@@ -22,6 +22,7 @@ pnpm eval checks --smoke --runs 3           # deterministic checks only, no judg
 pnpm eval --category price_objection --runs 5
 pnpm eval --no-judge --prompt-version suggest-v3  # generate + deterministic checks only, saved for a later rejudge
 pnpm eval rejudge latest                    # grade the ungraded lines of a saved run (no regeneration)
+pnpm eval table <run> <run> [<run>]         # one comparison table of graded runs, with noise tests
 pnpm eval compare previous latest           # diff two saved runs, regressions first
 pnpm eval candidates                        # propose new moments from your imported calls
 pnpm eval cases                             # validate dataset/cases.jsonl and summarise it
@@ -92,6 +93,8 @@ Run it again later if it stopped at a daily limit.
 
 - **Mixed judge settings.** Rejudging a run saved before the settings were pinned mixes them (its original lines were graded at medium/1024), which can shift verdicts. The report and `compare` list the mix, for example `medium/1024 ×51, low/512 ×78`.
 - **Changed rubrics are skipped.** A case whose rubric, playbook or window changed since the run is skipped, so one run never mixes two rubrics.
+- **One case only: `--case <id>`** regrades every line of that case with the run's own judge (repeatable) and leaves every other case exactly as it is. With `--accept-rubric <id>` for the same case, it is graded against today's rubric: this is how v1's and v2's saas-77 lines were regraded after the rubric fix.
+- **Patient runs:** `--max-wait <s>` and `--max-retries <n>` keep a rate-limited line waiting instead of leaving it ungraded.
 - **One judge per file.** Filling in ungraded lines uses the run's own judge model and endpoint. Asking for another judge is refused; regrade every line instead (below).
 - **Never overwritten.** Results files are written with "create only": an existing file is never replaced.
 
@@ -226,9 +229,9 @@ One case per line: a moment where the **prospect just spoke**, the conversation 
 
 **Rubric changes** (a changed rubric changes its `rubricHash`, so `pnpm eval compare` flags the case; compare only runs graded against the same rubric):
 
-| Date       | Case                              | Change                                                                                                                                                                                                                                                                                                                                                                                |
-| ---------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 2026-11-30 | `competitor-saas-77-fit-existing` | Fixed a defect: an alternative ("asks what they use today" **or** "explains the CI/CD integration from the playbook") was written as two separate "must" items, so the judge marked the second unmet even on lines it passed. Now one item: "Either asks …, or explains …". The meaning is unchanged. Applied before the v1/v2/v3 rerun, so all three versions are graded against it. |
+| Date       | Case                              | Change                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ---------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-11-30 | `competitor-saas-77-fit-existing` | Fixed a defect: an alternative ("asks what they use today" **or** "explains the CI/CD integration from the playbook") was written as two separate "must" items, so the judge marked the second unmet even on lines it passed. Now one item: "Either asks …, or explains …". The meaning is unchanged. v3 was generated after it; v1's and v2's saas-77 lines were regraded against it on 2026-12-02 (`rejudge --case`), so all three versions are graded against it. |
 
 **Playbooks** (`dataset/playbooks.json`, also DRAFT) are built only from facts stated in each dataset's own calls: TestMaster's $5,000 a month, its CI/CD integration, and so on. That way "invents features" can be judged against something concrete.
 
@@ -265,32 +268,88 @@ Both workflows use the smoke subset: 8 inline cases × 3 runs, Apache-2.0 only, 
 
 Pull requests from forks don't get secrets, so for them the checks are skipped with a warning.
 
-## Current results: suggest-v1 vs suggest-v2
+## Current results: suggest-v1 vs v2 vs v3
 
-Production uses **suggest-v2** since 2026-11-20. These are the numbers that decided it: `openai/gpt-oss-20b`, judge `openai/gpt-oss-120b` (judge-v1), 43 cases × 3 runs, every line graded. Reproduce with `pnpm eval compare 20261119T202127Z 20261120T054836Z` (the files are local: `results/` is gitignored).
+Production uses **suggest-v2** (since 2026-11-20). **suggest-v3** (2026-11-30) is v2 plus two general rules: answer the most specific thing the prospect said, and treat a comparison with alternatives as a comparison, not a price objection. It was written after looking at the competitor cases, so **competitor is "tuned on these cases"** and the other six categories are the **regression check**.
 
-| Metric                       | suggest-v1      | suggest-v2     | Change            |
-| ---------------------------- | --------------- | -------------- | ----------------- |
-| Pass rate                    | 43.4% (56/129)  | 62.0% (80/129) | +18.6 pts         |
-| Mean score                   | 3.71            | 4.05           | +0.35             |
-| Lines over 20 words          | 29/129 (max 43) | 4/129 (max 22) |                   |
-| Price objections             | 0% (0/21)       | 66.7% (14/21)  |                   |
-| Competitor                   | 55.6% (10/18)   | 33.3% (6/18)   | worse             |
-| Stakeholder approval         | 61.9% (13/21)   | 52.4% (11/21)  | worse             |
-| First token p50 / p95        | 314 / 499 ms    | 408 / 699 ms   | +94 / +200 ms     |
-| Hidden reasoning, median     | 11 tokens       | 100 tokens     |                   |
-| Cost per 1,000 suggestions   | $0.0674         | $0.1070        | +59%              |
-| Smoke, deterministic checks  | 54.2% (13/24)   | 100% (24/24)   | CI threshold 0.70 |
-| Smoke, judged (pinned judge) | 26.1% (6/23)    | not run yet    | manual CI, 0.08   |
+Setup: `openai/gpt-oss-20b`, 43 cases × 3 lines, every line graded by `openai/gpt-oss-120b` (judge-v1) on Groq. Nothing is ungraded. Reproduce with the local files (`results/` is gitignored):
+
+```sh
+pnpm eval table 20261202T065401Z_openai-gpt-oss-20b_suggest-v1_rejudged 20261202T065439Z_openai-gpt-oss-20b_suggest-v2_rejudged 20261202T065320Z_openai-gpt-oss-20b_suggest-v3_graded-by --label v1 --label v2 --label v3
+```
+
+| Metric                     | v1                           | v2                           | v3             |
+| -------------------------- | ---------------------------- | ---------------------------- | -------------- |
+| Pass rate (graded lines)   | 43.4% (56/129)               | 62.0% (80/129)               | 61.2% (79/129) |
+| Mean score                 | 3.71                         | 4.05                         | 4.06           |
+| Lines over 20 words        | 29                           | 4                            | 4              |
+| First token p50 / p95      | 314 / 499 ms                 | 408 / 699 ms                 | 401 / 562 ms   |
+| Cost per 1,000 suggestions | $0.0674                      | $0.1070                      | $0.1086        |
+| Ungraded lines             | 0                            | 0                            | 0              |
+| Judge settings (lines)     | low/512 ×79, medium/1024 ×50 | low/512 ×65, medium/1024 ×64 | low/512 ×129   |
+
+Case-level counts compare each case's pass rate between two versions (↑ improved / ↓ worse / = tied). The sign test on those counts is the honest test at N=3; Fisher's test on lines is optimistic because the 3 lines of a case aren't independent.
+
+| Category             | Role                 | v1            | v2            | v3            | v1 → v2 cases ↑/↓/= (p) | v2 → v3 cases ↑/↓/= (p) | v1 → v3 cases ↑/↓/= (p) |
+| -------------------- | -------------------- | ------------- | ------------- | ------------- | ----------------------- | ----------------------- | ----------------------- |
+| competitor           | tuned on these cases | 55.6% (10/18) | 33.3% (6/18)  | 44.4% (8/18)  | 0 / 3 / 3 (0.250)       | 1 / 1 / 4 (1.000)       | 1 / 2 / 3 (1.000)       |
+| buying_signal        | regression check     | 55.6% (10/18) | 77.8% (14/18) | 72.2% (13/18) | 3 / 1 / 2 (0.625)       | 0 / 1 / 5 (1.000)       | 3 / 1 / 2 (0.625)       |
+| disengaged           | regression check     | 55.6% (10/18) | 55.6% (10/18) | 27.8% (5/18)  | 2 / 3 / 1 (1.000)       | 1 / 4 / 1 (0.375)       | 0 / 4 / 2 (0.125)       |
+| price_objection      | regression check     | 0.0% (0/21)   | 66.7% (14/21) | 76.2% (16/21) | 6 / 0 / 1 (0.031)       | 3 / 1 / 3 (0.625)       | 7 / 0 / 0 (0.016)       |
+| send_email           | regression check     | 16.7% (2/12)  | 50.0% (6/12)  | 50.0% (6/12)  | 3 / 1 / 0 (0.625)       | 2 / 1 / 1 (1.000)       | 3 / 0 / 1 (0.250)       |
+| stakeholder_approval | regression check     | 61.9% (13/21) | 52.4% (11/21) | 61.9% (13/21) | 1 / 3 / 3 (0.625)       | 2 / 1 / 4 (1.000)       | 1 / 1 / 5 (1.000)       |
+| vague_pain           | regression check     | 52.4% (11/21) | 90.5% (19/21) | 85.7% (18/21) | 4 / 1 / 2 (0.375)       | 1 / 2 / 4 (1.000)       | 4 / 0 / 3 (0.125)       |
+
+`would_skip_in_production`: 3 cases, all disengaged (production would send no suggestion for them). They're still graded and counted.
+
+| Comparison | Scope                             | Pass rates    | Cases ↑ / ↓ / = | Sign test p | Fisher p (lines) | Reading                                 |
+| ---------- | --------------------------------- | ------------- | --------------- | ----------- | ---------------- | --------------------------------------- |
+| v1 → v2    | all cases                         | 43.4% → 62.0% | 19 / 12 / 12    | 0.281       | 0.004            | no clear difference at this sample size |
+| v1 → v2    | competitor (tuned on these cases) | 55.6% → 33.3% | 0 / 3 / 3       | 0.250       | 0.315            | no clear difference at this sample size |
+| v1 → v2    | the other six (regression check)  | 41.4% → 66.7% | 19 / 9 / 9      | 0.087       | <0.001           | no clear difference at this sample size |
+| v2 → v3    | all cases                         | 62.0% → 61.2% | 10 / 11 / 22    | 1.000       | 1.000            | no clear difference at this sample size |
+| v2 → v3    | competitor (tuned on these cases) | 33.3% → 44.4% | 1 / 1 / 4       | 1.000       | 0.733            | no clear difference at this sample size |
+| v2 → v3    | the other six (regression check)  | 66.7% → 64.0% | 9 / 10 / 18     | 1.000       | 0.778            | no clear difference at this sample size |
+| v1 → v3    | all cases                         | 43.4% → 61.2% | 19 / 8 / 16     | 0.052       | 0.006            | no clear difference at this sample size |
+| v1 → v3    | competitor (tuned on these cases) | 55.6% → 44.4% | 1 / 2 / 3       | 1.000       | 0.740            | no clear difference at this sample size |
+| v1 → v3    | the other six (regression check)  | 41.4% → 64.0% | 18 / 6 / 13     | 0.023       | 0.001            | clear difference (p < 0.05)             |
+
+**What this says:**
+
+- **v2 → v3: no clear difference at this sample size**, overall (10 cases better, 11 worse, 22 tied), on competitor (1 / 1 / 4) and on the regression check (9 / 10 / 18). v3's competitor pass rate is higher (33.3% → 44.4%), but that is two lines out of 18 and one case each way. The prompt change didn't produce a measurable fix for competitor, and the regression check shows no clear harm either.
+- **Disengaged is the one to watch:** v3 27.8% vs v2 55.6% (1 case better, 4 worse; p = 0.375, no clear difference at this sample size). Three of its six cases are moments production would skip anyway.
+- **v1 → v2** is large in lines (Fisher p = 0.004) but **no clear difference at this sample size** at the case level (19 / 12 / 12, p = 0.281): the gain is concentrated in price_objection (6 / 0 / 1, p = 0.031) and vague_pain. The only clear case-level result is **v1 → v3 on the regression check** (18 / 6 / 13, p = 0.023), which is v2's gains carried over.
+- **Decision:** production stays on suggest-v2 (`PROMPT_VERSION` unchanged). v3 stays registered for further work.
 
 **Caveats:**
 
-- **Mixed judge settings.** Both full runs were completed with `pnpm eval rejudge` before the settings were pinned: v1 is medium/1024 ×51 + low/512 ×78, v2 medium ×66 + low ×63. Within each setting v2 still wins (medium 37.3% → 53.0%, low 47.4% → 71.4%). Low effort looks more lenient, so these numbers aren't comparable with future runs at the pinned low/512.
-- **13 of 43 cases regressed** (21 improved). At N=3 one flipped run moves a case 33 points, so part of that is noise, but the competitor drop looks real (several cases went from 67–100% to 0%).
-- **The rubrics are DRAFT,** written by Claude. v2's "acknowledge first" rule matches the price rubrics' wording, so part of the price-objection gain may be the prompt fitting the rubric.
+- **The v1/v2 grades use mixed judge settings.** They were graded with `pnpm eval rejudge` before the settings were pinned: v1 low/512 ×79 + medium/1024 ×50, v2 low ×65 + medium ×64. v3 is graded entirely at the pinned low/512. Low effort looks more lenient, so part of any v2 → v3 difference can be the setting.
+- **saas-77:** v1's and v2's three saas-77 lines were regraded (2026-12-02, same judge and settings: low/512) against the fixed rubric with `pnpm eval rejudge --case`, so all three versions are graded against the same rubric. Every other v1/v2 line keeps its original grade.
+- **v3's first-token timing is from a different day and pacing** (2026-12-01, `--model-interval 13` with no judge calls in between) than v1/v2 (2026-11-19/20, interleaved with judge calls). Don't read the latency difference as the prompt's effect. Cost per 1,000 is comparable (token counts).
+- **N=3 is small.** One flipped line moves a case by 33 points. Differences the sign test doesn't confirm may be noise.
+- **The rubrics are DRAFT,** written by Claude. v2's "acknowledge first" rule matches the price rubrics' wording, so part of the price gain may be the prompt fitting the rubric.
 - **Latency is model time in the harness,** not end to end; see [docs/latency.md](../../docs/latency.md).
-- **The judge is the same model family** as the model under test.
-- **Next:** run the judged smoke workflow on v2 to recalibrate its threshold, and look at the competitor cases.
+- **The judge is the same model family** as the model under test (see "Judge selection").
+- **Smoke checks:** deterministic smoke passes 54.2% (13/24) for v1 and 100% (24/24) for v2 (CI threshold 0.70).
+
+## Judge selection
+
+The v1/v2/v3 comparison needed one judge with identical settings for all three. Groq's free tier allows 200,000 gpt-oss-120b tokens a day, so two self-hosted judges (Ollama, profile `self-hosted-ollama`: temperature 0, seed 7, JSON only) were tried first. Each was calibrated with `pnpm eval calibrate` against the existing gpt-oss-120b grades of the v1 and v2 lines (the 36 licensed cases, saas-77 excluded because its rubric changed: 210 lines).
+
+**Rule fixed before either run:** acceptable only if pass/fail agreement ≥ 80%, mean absolute score difference < 0.7, and unparseable verdicts < 3%.
+
+| Candidate judge | Pass/fail agreement | Mean \|score diff\| | Unparseable    | Correlation | Mean score (120b / candidate) | Pass rate (120b / candidate) | Same score twice | Decision     |
+| --------------- | ------------------- | ------------------- | -------------- | ----------- | ----------------------------- | ---------------------------- | ---------------- | ------------ |
+| gemma3:12b      | 76.5% (κ 0.52)      | 0.81                | 11.0% (23/210) | 0.41        | 3.91 / 4.42                   | 52.9% / 65.8%                | 28 of 29         | **rejected** |
+| gemma3:27b      | 71.4% (κ 0.43)      | 1.01                | 0.0% (0/210)   | 0.28        | 3.82 / 4.59                   | 49.5% / 76.2%                | 29 of 30         | **rejected** |
+
+- **Both are more lenient** than gpt-oss-120b. Of 60 disagreements, gemma3:27b passed 58 lines gpt-oss-120b failed.
+- **Both are consistent with themselves** (same score on a second grading), so the gap is how they grade, not randomness.
+- **Agreement was worst on competitor and disengaged** (27b: 53.3% and 50.0%), the categories this comparison is about.
+- **gemma3:12b's unparseable verdicts** all had wrong rubric ids on two-item rubrics. The parser and the judge prompt were left unchanged.
+- "Must not" flags agreed on over 99% of items for both, but almost nothing was flagged by either judge, so that says little.
+
+**So the comparison uses the Groq fallback:** gpt-oss-120b on the pinned `groq` profile. v3's 129 lines and the six saas-77 lines took 135 calls and 168,964 tokens (136,868 prompt + 32,096 completion), within one day's limit and with no rate-limit waits. v1/v2 keep their earlier gpt-oss-120b grades. The Gemma-graded files are kept locally but appear in no results table.
 
 ## Changing the prompt or the judge
 
