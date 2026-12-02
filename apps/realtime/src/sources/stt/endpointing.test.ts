@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   EndpointMatcher,
+  normalizeForWer,
   normalizeWords,
+  normalizedWordErrors,
+  numberToWords,
   percentile,
   scoreChannel,
   summarizeScores,
@@ -94,5 +97,54 @@ describe('wordErrors', () => {
       words: 4,
     });
     expect(wordErrors('a b c', '')).toEqual({ errors: 3, words: 3 });
+  });
+});
+
+describe('normalized WER', () => {
+  it('spells numbers out', () => {
+    expect(numberToWords(0)).toBe('zero');
+    expect(numberToWords(24)).toBe('twenty four');
+    expect(numberToWords(400_000)).toBe('four hundred thousand');
+    expect(numberToWords(1_250_013)).toBe('one million two hundred fifty thousand thirteen');
+  });
+
+  it('expands money, percentages, ranges, 24/7, ordinals, decimals and times', () => {
+    expect(normalizeForWer('My budget is around $400,000.')).toEqual(
+      'my budget is around four hundred thousand dollars'.split(' '),
+    );
+    expect(normalizeForWer('a 15% off promotion')).toEqual(
+      'a fifteen percent off promotion'.split(' '),
+    );
+    expect(normalizeForWer('takes 3-5 business days')).toEqual(
+      'takes three to five business days'.split(' '),
+    );
+    expect(normalizeForWer('24/7 support')).toEqual('twenty four seven support'.split(' '));
+    expect(normalizeForWer('the 1st and 22nd')).toEqual('the first and twenty second'.split(' '));
+    expect(normalizeForWer('2.5 hours')).toEqual('two point five hours'.split(' '));
+    expect(normalizeForWer('Thursday at 2 PM')).toEqual(normalizeForWer('THURSDAY AT TWO P M'));
+    expect(normalizeForWer('at 2 p.m.')).toEqual(['at', 'two', 'pm']);
+    expect(normalizeForWer('a 30-day window')).toEqual('a thirty day window'.split(' '));
+  });
+
+  it('treats okay, ok and o.k. as the same word', () => {
+    expect(normalizeForWer('Okay, OK, o.k.')).toEqual(['okay', 'okay', 'okay']);
+  });
+
+  it('expands contractions (straight or curly apostrophes) and keeps possessives as one word', () => {
+    expect(normalizeForWer("I'm sure you’ll see it's fine, we can't")).toEqual(
+      'i am sure you will see it is fine we can not'.split(' '),
+    );
+    expect(normalizeForWer("don't, haven't, they're, we've, I'd")).toEqual(
+      'do not have not they are we have i would'.split(' '),
+    );
+    expect(normalizeForWer("today's children's")).toEqual(['todays', 'childrens']);
+  });
+
+  it('removes errors that are only formatting, and keeps real ones', () => {
+    const ref = "I'm looking at $400,000, okay?";
+    const asr = 'I AM LOOKING AT FOUR HUNDRED THOUSAND DOLLARS OK';
+    expect(wordErrors(ref, asr).errors).toBeGreaterThan(0);
+    expect(normalizedWordErrors(ref, asr)).toEqual({ errors: 0, words: 9 });
+    expect(normalizedWordErrors('the pricing is high', 'deprising is high').errors).toBe(2);
   });
 });

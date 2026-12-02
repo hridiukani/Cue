@@ -11,7 +11,12 @@ export type SttResult =
   /** The words heard so far in the current turn (replaces the previous interim). */
   | { kind: 'interim'; text: string }
   /** The provider decided the turn ended (its endpoint), with the turn's full text. */
-  | { kind: 'final'; text: string };
+  | {
+      kind: 'final';
+      text: string;
+      /** What ended the turn, for analysis, e.g. "speech_final", "utterance_end", "endpoint", "flush". */
+      via?: string;
+    };
 
 export interface SttStream {
   /** Mono float samples at the stream's sample rate, sent in real time. */

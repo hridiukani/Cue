@@ -138,7 +138,7 @@ describe('SttSource', () => {
     clock.advance(700);
     fake.emit('rep', { kind: 'interim', text: 'hello' });
     clock.advance(700); // 1400 ms of audio sent; the rep line ended at 1000 ms
-    fake.emit('rep', { kind: 'final', text: 'hello there' });
+    fake.emit('rep', { kind: 'final', text: 'hello there', via: 'endpoint' });
     expect(measurements).toHaveLength(1);
     expect(measurements[0]).toMatchObject({
       speaker: 'rep',
@@ -147,6 +147,7 @@ describe('SttSource', () => {
       finalAt: T0 + 1400,
       speechEndedAt: T0 + 1000,
       endpointingMs: 400,
+      via: 'endpoint',
       match: { kind: 'line', lineIndex: 0 },
       line: { idx: 0, text: 'hello there' },
     });

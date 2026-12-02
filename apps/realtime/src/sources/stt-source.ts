@@ -29,6 +29,8 @@ export interface SttFinalMeasurement {
   /** Null for an early split (no line had ended yet). */
   speechEndedAt: number | null;
   endpointingMs: number | null;
+  /** What ended the turn, as the provider reported it. */
+  via: string | null;
   /** The manifest line this final closed (reference text for WER), if any. */
   line: { idx: number; text: string; speechEndMs: number } | null;
 }
@@ -351,6 +353,7 @@ export class SttSource implements CallSource {
       match,
       speechEndedAt,
       endpointingMs: speechEndedAt === null ? null : finalAt - speechEndedAt,
+      via: r.via ?? null,
       line: line ? { idx: line.idx, text: line.text, speechEndMs: line.speechEndMs } : null,
     });
     this.emit({

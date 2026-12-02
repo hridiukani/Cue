@@ -139,8 +139,171 @@ export function wordErrors(
   reference: string,
   hypothesis: string,
 ): { errors: number; words: number } {
-  const ref = normalizeWords(reference);
-  const hyp = normalizeWords(hypothesis);
+  return editDistance(normalizeWords(reference), normalizeWords(hypothesis));
+}
+
+// ---------------------------------------------------------------- WER normalization
+//
+// Raw WER (normalizeWords) only lowercases and strips punctuation, so "$400,000"
+// vs "four hundred thousand dollars" or "I'm" vs "I am" count as errors. The
+// normalized WER spells numbers out, unifies okay/ok, expands contractions and
+// joins "p m" into "pm", on both sides. Report both.
+
+const ONES = [
+  'zero',
+  'one',
+  'two',
+  'three',
+  'four',
+  'five',
+  'six',
+  'seven',
+  'eight',
+  'nine',
+  'ten',
+  'eleven',
+  'twelve',
+  'thirteen',
+  'fourteen',
+  'fifteen',
+  'sixteen',
+  'seventeen',
+  'eighteen',
+  'nineteen',
+];
+const TENS = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
+const SCALES: [number, string][] = [
+  [1_000_000_000, 'billion'],
+  [1_000_000, 'million'],
+  [1_000, 'thousand'],
+  [100, 'hundred'],
+];
+
+/** A non-negative integer in words, e.g. 400000 -> "four hundred thousand". */
+export function numberToWords(n: number): string {
+  if (!Number.isInteger(n) || n < 0) throw new Error(`numberToWords: ${n}`);
+  if (n < 20) return ONES[n] ?? '';
+  if (n < 100) {
+    const t = TENS[Math.floor(n / 10)] ?? '';
+    return n % 10 === 0 ? t : `${t} ${ONES[n % 10] ?? ''}`;
+  }
+  for (const [value, name] of SCALES) {
+    if (n >= value) {
+      const head = `${numberToWords(Math.floor(n / value))} ${name}`;
+      const rest = n % value;
+      return rest === 0 ? head : `${head} ${numberToWords(rest)}`;
+    }
+  }
+  return '';
+}
+
+const ORDINALS: Record<string, string> = {
+  one: 'first',
+  two: 'second',
+  three: 'third',
+  five: 'fifth',
+  eight: 'eighth',
+  nine: 'ninth',
+  twelve: 'twelfth',
+};
+function ordinal(words: string): string {
+  const parts = words.split(' ');
+  const last = parts.pop() ?? '';
+  const ord = ORDINALS[last] ?? (last.endsWith('y') ? `${last.slice(0, -1)}ieth` : `${last}th`);
+  return [...parts, ord].join(' ');
+}
+
+const CONTRACTIONS: Record<string, string> = {
+  "can't": 'can not',
+  "won't": 'will not',
+  "shan't": 'shall not',
+  "ain't": 'is not',
+  "let's": 'let us',
+  "it's": 'it is',
+  "that's": 'that is',
+  "there's": 'there is',
+  "here's": 'here is',
+  "what's": 'what is',
+  "who's": 'who is',
+  "he's": 'he is',
+  "she's": 'she is',
+  "where's": 'where is',
+  "how's": 'how is',
+};
+const SUFFIXES: [RegExp, string][] = [
+  [/n't$/, ' not'],
+  [/'re$/, ' are'],
+  [/'ve$/, ' have'],
+  [/'ll$/, ' will'],
+  [/'m$/, ' am'],
+  [/'d$/, ' would'],
+];
+
+function expandNumbers(text: string): string {
+  return text
+    .replace(/\b24\/7\b/g, ' twenty four seven ')
+    .replace(/(\d+)\s*-\s*(\d+)/g, '$1 to $2')
+    .replace(/\$\s?([\d,]+(?:\.\d+)?)/g, '$1 dollars')
+    .replace(/([\d.]+)\s?%/g, '$1 percent')
+    .replace(
+      /(\d[\d,]*)(?:\.(\d+))?(st|nd|rd|th)?/g,
+      (_m, int: string, frac?: string, ord?: string) => {
+        let words = numberToWords(Number(int.replace(/,/g, '')));
+        if (ord) words = ordinal(words);
+        if (frac) {
+          // frac matched \d+, so it is ASCII digits only.
+          const digits = Array.from({ length: frac.length }, (_, i) => ONES[Number(frac[i])] ?? '');
+          words += ` point ${digits.join(' ')}`;
+        }
+        return ` ${words} `;
+      },
+    );
+}
+
+/** Words for normalized WER (see above). */
+export function normalizeForWer(text: string): string[] {
+  const words = expandNumbers(text.toLowerCase().replace(/[‘’]/g, "'"))
+    .replace(/\bo\.k\.?/g, 'okay')
+    .replace(/\b([ap])\.\s?m\b\.?/g, '$1m')
+    .replace(/[^a-z0-9']+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean)
+    .flatMap((w) => {
+      const t = w.replace(/^'+|'+$/g, '');
+      if (t === 'ok') return ['okay'];
+      const fixed = CONTRACTIONS[t];
+      if (fixed) return fixed.split(' ');
+      for (const [re, rep] of SUFFIXES) if (re.test(t)) return t.replace(re, rep).split(' ');
+      return [t.replace(/'/g, '')]; // possessives: "today's" -> "todays"
+    })
+    .filter(Boolean);
+  // "p m" / "a m" -> "pm" / "am" when it follows a number word or stands alone.
+  const out: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i] ?? '';
+    if ((w === 'p' || w === 'a') && words[i + 1] === 'm') {
+      out.push(`${w}m`);
+      i++;
+    } else {
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+/** Word errors after normalizeForWer on both sides. */
+export function normalizedWordErrors(
+  reference: string,
+  hypothesis: string,
+): { errors: number; words: number } {
+  return editDistance(normalizeForWer(reference), normalizeForWer(hypothesis));
+}
+
+function editDistance(
+  ref: readonly string[],
+  hyp: readonly string[],
+): { errors: number; words: number } {
   let prev = Array.from({ length: hyp.length + 1 }, (_, j) => j);
   for (let i = 1; i <= ref.length; i++) {
     const cur = [i];
