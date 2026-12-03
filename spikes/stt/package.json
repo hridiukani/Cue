@@ -9,6 +9,7 @@
     "offline-check": "tsx src/offline-check.ts",
     "harness": "tsx src/harness.ts",
     "degraded-check": "tsx src/degraded-check.ts",
+    "speculation-check": "tsx src/speculation-check.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {

@@ -321,17 +321,18 @@ The endpointing row is from this spike: **synthetic speech, local runs, 2026-12-
 
 Commands, model downloads and the dataset rules are in `spikes/stt/README.md`.
 
-- **Results:** `data/stt-spike/harness-<provider>-<setting>-<tag>-<time>.{jsonl,summary.json}`, one JSON line per final with `speech_ended_at`, `finalAt`, the matched line and what ended the turn. Plus `degraded-check.log`.
+- **Results:** `data/stt-spike/harness-<provider>-<setting>-<tag>-<time>.{jsonl,summary.json}`, one JSON line per final with `speech_ended_at`, `finalAt`, the matched line and what ended the turn. Plus `degraded-check.log` and `speculation-check.log`.
 - **Running it:**
   - `npm run harness -- --provider deepgram --setting 300 --concurrency 2`
   - `npm run degraded-check`
-  - Both run in `spikes/stt/`, outside the pnpm workspace.
+  - `npm run speculation-check`
+  - All run in `spikes/stt/`, outside the pnpm workspace.
 
 ### Future work: speculating on interim transcripts
 
 Endpointing is now the largest stage in the budget, bigger than the model's time to first token. The way around it is to stop waiting for it.
 
-- **Start the suggestion request on a stable interim** instead of the final: for example, when the interim text hasn't changed for about 200 ms, or when Deepgram sends `speech_final` candidates.
+- **Start the suggestion request on a stable interim** instead of the final: for example, when the interim text hasn't changed for N ms. The estimate below shows N has to be longer than the recognizer's interim update interval.
 - **Discard the speculative answer** if the final text differs materially, or if the speaker keeps talking.
 - **What it could buy:** most of the 300–1,000 ms of endpointing would overlap with the model's 320 ms time to first token.
 - **What it costs:**
@@ -339,4 +340,56 @@ Endpointing is now the largest stage in the budget, bigger than the model's time
   - A risk of answering half a sentence. On degraded audio at 300 ms, 140 of about 530 turns were already early splits.
   - Two new numbers to track: the speculation hit rate, and tokens per shown suggestion.
 - **It needs a new timestamp** for when the speculative request was sent. `utterance_end_at` would keep meaning "final transcript arrived".
-- **Not built.** It should be measured on real (consented, licensed) or synthetic speech the same way as above before it's trusted.
+- **Not built.** The estimate below is a simulation over sherpa's interims. A built version would still need measuring end to end.
+
+### Speculation estimate (synthetic speech, simulated, sherpa only)
+
+> **An estimate from a simulation on synthetic speech (text-to-speech), not a measurement of a built system.** Nothing speculative was built. No Groq or Deepgram calls were made. Measured 2026-12-03.
+
+**Method** (`npm run speculation-check`, local, audio time):
+
+- The prospect channel of the same 20 synthetic calls (189 prospect lines) was replayed through sherpa (rule2 0.4 s and 0.8 s), recording every change of the interim text.
+- **A speculative start** fires when the interim text has been non-empty and unchanged for N ms (150, 250, 350). It fires again whenever the text changes and then holds still for N ms.
+- **Wasted start:** the interim text changed after the start, before the final, so its answer would be thrown away. The change comes from more speech, or from the recognizer adding the last word late. Wasted starts are costed at **about 1,000 tokens each**.
+- **Surviving start:** a start whose text equals the final's. **Head start** = final arrival − surviving start, per prospect line.
+- A line whose final has no surviving start gets no head start. It falls back to waiting for the final, as today.
+
+**sherpa updates its interim text every 320 ms** (p10, p50 and p90 are all 320 ms, one decode chunk of the streaming model). That interval decides everything below.
+
+| rule2 | Audio    | N      | Lines with a head start | Head start p50 / p95 | Wasted / all starts | Wasted rate | Wasted per prospect line | Wasted tokens per call |
+| ----- | -------- | ------ | ----------------------- | -------------------- | ------------------- | ----------- | ------------------------ | ---------------------- |
+| 0.4 s | clean    | 150 ms | 189 (100%)              | 480 / 480 ms         | 2,318 / 2,530       | 92%         | 12.3                     | ~116k                  |
+| 0.4 s | clean    | 250 ms | 189 (100%)              | 380 / 380 ms         | 2,318 / 2,530       | 92%         | 12.3                     | ~116k                  |
+| 0.4 s | clean    | 350 ms | 124 (66%)               | 280 / 280 ms         | 37 / 166            | 22%         | 0.20                     | ~1.9k                  |
+| 0.4 s | degraded | 150 ms | 189 (100%)              | 480 / 480 ms         | 2,170 / 2,394       | 91%         | 11.5                     | ~109k                  |
+| 0.4 s | degraded | 250 ms | 189 (100%)              | 380 / 380 ms         | 2,170 / 2,394       | 91%         | 11.5                     | ~109k                  |
+| 0.4 s | degraded | 350 ms | 127 (67%)               | 280 / 280 ms         | 67 / 203            | 33%         | 0.35                     | ~3.4k                  |
+| 0.8 s | clean    | 150 ms | 189 (100%)              | 800 / 800 ms         | 2,335 / 2,530       | 92%         | 12.4                     | ~117k                  |
+| 0.8 s | clean    | 250 ms | 189 (100%)              | 700 / 700 ms         | 2,335 / 2,530       | 92%         | 12.4                     | ~117k                  |
+| 0.8 s | clean    | 350 ms | 189 (100%)              | 600 / 600 ms         | 54 / 249            | 22%         | 0.29                     | ~2.7k                  |
+| 0.8 s | degraded | 150 ms | 189 (100%)              | 800 / 800 ms         | 2,198 / 2,391       | 92%         | 11.6                     | ~110k                  |
+| 0.8 s | degraded | 250 ms | 189 (100%)              | 700 / 700 ms         | 2,198 / 2,391       | 92%         | 11.6                     | ~110k                  |
+| 0.8 s | degraded | 350 ms | 189 (100%)              | 600 / 600 ms         | 98 / 291            | 34%         | 0.52                     | ~4.9k                  |
+
+"Per call" is per synthetic call: about 9.5 prospect lines in 2.2 minutes of audio.
+
+**What it says:**
+
+- **N below 320 ms is unusable with sherpa.** A rule with N under the update interval fires between every update while the prospect is still talking. That's about 12 wasted starts per prospect line, roughly 110–117k tokens per call. A full call costs about 35k tokens today, and the daily Groq limit is 200k, shared with the live site. N = 150 and N = 250 give identical counts for the same reason: both are inside one 320 ms step.
+- **N = 350 ms (just over one step) is the only workable setting here:**
+  - Wasted starts: **22% of starts clean, 33–34% degraded**, which is 0.2–0.5 per prospect line. That's about **2–5k extra tokens per call**, or roughly +5–14% on a 35k-token call.
+  - Almost all of them fire **during** a line, at the pause between two sentences of a multi-sentence reply. Degraded audio has more of them, probably because noise and band-limiting make the recognizer pause its output more often.
+  - Head start: **600 ms at rule2 0.8 s** (every line) and **280 ms at rule2 0.4 s** (only 66–67% of lines). At 0.4 s the final often arrives less than 350 ms after the last word appears, so there's nothing to win on those lines.
+- **What that would mean for endpointing** (subtracting from the wall-clock p50 in the results table, a rough estimate):
+  - rule2 0.8 s clean: 1,396 − 600 ≈ **800 ms**.
+  - rule2 0.4 s clean: 988 − 280 ≈ **710 ms**, on two-thirds of lines.
+  - Both are still slower than Deepgram at 300 ms without speculation (518 ms p50), and sherpa's transcripts are worse (15% vs 3% normalized WER).
+- **p50 equals p95 because synthetic speech is too regular.** Every interim change lands on a 320 ms step, TTS lines end cleanly, and the final follows the last change after a fixed number of steps. Real speech would spread these values, and the wasted rate would likely be higher, from hesitations, "um"s and trailing words.
+
+**Deepgram wasn't simulated.** The harness didn't record interim timings, and new Deepgram calls were out of scope. All that can be said from the existing finals is an upper bound. A start can't come earlier than N ms after the last interim change, so at 300 ms endpointing (`speech_final` p50 508 ms on clean audio) the head start is at most about 508 − N ms at p50, before recognition lag. That's at most about 360 / 260 / 160 ms for N = 150 / 250 / 350. Measuring it would need a harness run that logs interims.
+
+**Caveats:**
+
+- Audio time, not wall clock (in-process sherpa adds about 40 ms on the wall clock).
+- The prospect channel only. Rep lines were never sent, so there's no cross-talk.
+- The model cost of a wasted start is a flat assumption (~1,000 tokens). Its real cost depends on the prompt size and on whether the request is cancelled before the answer finishes.

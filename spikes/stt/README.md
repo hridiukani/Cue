@@ -56,3 +56,18 @@ For each call, under `data/blobs/synthetic/gwenshap/sales-transcripts/<id>/`:
 - `manifest.json`: what it is, the source dataset and license, the voices, and each line's real `speechStartMs`/`speechEndMs` (energy-trimmed, 10 ms resolution). This is the ground truth endpointing delay is measured against.
 
 Lines are placed so each one's speech starts 600 ms (`--gap-ms`) after the previous line's speech ends, the same pause the importer estimates for these text-only datasets.
+
+## Measure
+
+Every result is labelled synthetic speech and written to `data/stt-spike/`.
+
+```sh
+npm run offline-check                                            # sherpa, audio time, local
+npm run harness -- --provider local --setting 0.4 --concurrency 2  # real time through SttSource
+npm run harness -- --provider deepgram --setting 300 --concurrency 2  # cloud, needs DEEPGRAM_API_KEY
+npm run degraded-check                                           # band vs noise vs ground truth, local
+npm run speculation-check                                        # interim-stability estimate, local
+```
+
+- **Deepgram:** keep `--concurrency` at 2 or lower on a home uplink (4 real-time streams). The harness reports the socket backlog, so you can tell when a run was starved.
+- **`speculation-check`:** replays the prospect channel through sherpa and simulates starting a suggestion once the interim text hasn't changed for N ms. It's an estimate, and it makes no network calls.
