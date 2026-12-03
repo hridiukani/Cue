@@ -2,13 +2,13 @@
 
 Latency is Cue's core product metric. Every suggestion stores five timestamps in the `suggestions` table. **Never remove them.**
 
-| Column               | Meaning                                                                 | Clock                                                    |
-| -------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------- |
-| `utterance_end_at`   | The prospect stopped speaking. **In replay, see the limitation below.** | realtime server                                          |
-| `request_sent_at`    | The request to the model was sent.                                      | realtime server                                          |
-| `first_token_at`     | The first token of the answer arrived.                                  | realtime server                                          |
-| `last_token_at`      | The last token arrived, or we stopped at 20 words.                      | realtime server                                          |
-| `client_rendered_at` | The suggestion was painted in the rep's browser.                        | server time plus a browser-measured duration (see below) |
+| Column               | Meaning                                                                | Clock                                                    |
+| -------------------- | ---------------------------------------------------------------------- | -------------------------------------------------------- |
+| `utterance_end_at`   | The prospect's final transcript arrived. **See the limitation below.** | realtime server                                          |
+| `request_sent_at`    | The request to the model was sent.                                     | realtime server                                          |
+| `first_token_at`     | The first token of the answer arrived.                                 | realtime server                                          |
+| `last_token_at`      | The last token arrived, or we stopped at 20 words.                     | realtime server                                          |
+| `client_rendered_at` | The suggestion was painted in the rep's browser.                       | server time plus a browser-measured duration (see below) |
 
 `packages/db` → `toSuggestionTimings()` turns a row into the shared `SuggestionTimings` shape. `packages/evals` → `summarizeEndToEnd()` computes p50 and p95 from those.
 
@@ -16,8 +16,8 @@ Latency is Cue's core product metric. Every suggestion stores five timestamps in
 
 Replays play the dataset's **own transcript**. Nothing listens to audio, so nothing detects the end of speech. During replay:
 
-- **`utterance_end_at` is when the replay emitted the prospect's final transcript line.** That's the moment a speech-to-text service _would_ deliver its final result. In a live call, `utterance_end` comes first and the final result arrives later.
-- So **replay latency excludes the speech-to-text delay**: endpointing (waiting to be sure the speaker stopped) and the transcription itself. With a streaming speech-to-text service that's typically a few hundred milliseconds, set mostly by the endpointing setting. Real end-to-end latency will be **higher** than what replay shows.
+- **`utterance_end_at` is when the replay emitted the prospect's final transcript line.** That's the moment a speech-to-text service _would_ deliver its final result. In a live call, the speaker stops first and the final result arrives later.
+- So **replay latency excludes the speech-to-text delay**: endpointing (waiting to be sure the speaker stopped) and the transcription itself. On synthetic speech the spike measured roughly 0.4 to 1.4 s at p50, set mostly by the endpointing setting (see the spike section below). Real end-to-end latency will be **higher** than what replay shows.
 - **What replay does measure:**
   - saving the final;
   - building the prompt;
@@ -26,7 +26,7 @@ Replays play the dataset's **own transcript**. Nothing listens to audio, so noth
 
   In other words, everything Cue controls downstream of the transcript.
 
-When a speech-to-text source is added (a future `SttSource`), `utterance_end_at` should come from the provider's end-of-speech signal instead. Then the gap between it and the final result becomes measurable too.
+**`utterance_end_at` keeps this meaning everywhere: the final transcript arrived.** The speech-to-text spike (`SttSource`, behind `CUE_STT_PROVIDER`, off by default) doesn't change it. With speech-to-text on, `utterance_end_at` is when the provider's final arrived, so it already includes endpointing. The moment speech actually ended (`speech_ended_at`) is only known for synthetic audio, where the script that made the audio knows it. It's written to the spike's results files (`data/stt-spike/`), never to the database. The measured gap is in [Speech-to-text spike (synthetic speech)](#speech-to-text-spike-synthetic-speech) below.
 
 Other replay caveats:
 
@@ -201,3 +201,142 @@ Only record numbers measured against a **real** provider, with the date, model a
 
 - **Paint max, 10.3 s:** this looks like a background tab, where the browser throttles the frame callbacks that report "painted". p95 is unaffected.
 - **First token max, 1,148 ms:** under the 1.5 s drop deadline, so nothing was dropped.
+
+## Speech-to-text spike (synthetic speech)
+
+> **Every number in this section is from synthetic speech (text-to-speech), not real-call audio.** Treat it as the floor for what a real call costs, not as real-call performance. Real calls have overlapping speech, hesitations, accents and network jitter that a clean TTS voice doesn't.
+
+Measured 2026-12-02 on branch `stt-spike`. It isn't deployed: `CUE_STT_PROVIDER` is `off` by default and config refuses anything else in production.
+
+### What was measured
+
+**Endpointing delay** = when the final transcript arrived − when the speech actually ended. It's the gap between the end of speech and `utterance_end_at`, the stage replay leaves out.
+
+- **Audio.** 20 gwenshap calls (Apache-2.0 transcripts), synthesized locally with Piper (`vits-piper-en_US-libritts_r-medium`, CC BY 4.0, 8 voices). That's 389 lines and 44.7 min per channel, with 600 ms of silence between turns.
+  - **No real-sales audio went to any third-party service.** `SttSource` runs a cloud privacy guard before opening a cloud stream. It refuses audio outside `data/blobs/synthetic/`, audio whose manifest isn't marked synthetic, local-only datasets (real-sales), and any license other than Apache-2.0.
+- **Clean and degraded, side by side.** Each call has a **clean** version (16 kHz) and a **degraded** version: band-limited to 300–3400 Hz, 8 kHz μ-law, white noise at 20 dB SNR. Both are time-aligned to the same lines.
+- **Ground truth.** The script that made the audio knows where each line's speech ends, measured by energy on the clean audio (10 ms frames, −40 dB). The harness takes the wall-clock time it actually sent the 20 ms chunk containing that point and corrects it to the exact sample.
+- **Real time, real pipeline.** Audio goes through the same `SttSource` code the server uses, paced at 1× on the wall clock. Both speakers are streamed (one stream per channel), and 2 calls run at once. That's 4 audio streams, kept under the home uplink limit (see the uplink caveat).
+- **Matching finals to lines.** A final closes every line whose speech ended since the previous final, and its delay is measured against the last of them.
+  - An **early split** is a final that closes no line: the provider ended a turn mid-line.
+  - A line closed together with another is **merged**. A line never closed is **missed**. There were none of either in any run.
+- **WER** (word error rate) is reported **raw**, and **normalized** after spelling out numbers, unifying okay/ok and expanding contractions. The normalized figure is the fairer one: the raw one counts "3" vs "three" as an error.
+- **Providers:**
+  - **Deepgram** `nova-3` (cloud), with `endpointing` at 300 ms and 800 ms and `utterance_end_ms=1000` as the fallback. A turn ends on `speech_final`, or on `UtteranceEnd` if that never comes.
+  - **sherpa-onnx** streaming zipformer (`en-2023-06-26`, int8), **fully local**, with `rule2MinTrailingSilence` at 0.4 s and 0.8 s.
+
+### Results
+
+Wall-clock endpointing in ms. 20 calls, 389 lines per variant, every line measured. Synthetic speech.
+
+| Provider, setting     | Audio    | p50   | p95   | max   | Early splits | WER raw | WER normalized |
+| --------------------- | -------- | ----- | ----- | ----- | ------------ | ------- | -------------- |
+| Deepgram, 300 ms (b)  | clean    | 518   | 1,258 | 1,374 | 4            | 3.7%    | 2.9%           |
+| Deepgram, 300 ms (b)  | degraded | 395   | 1,177 | 3,862 | 140          | 5.8%    | 5.1%           |
+| Deepgram, 300 ms (a)  | clean    | 537   | 1,254 | 2,280 | 5            | 3.7%    | 2.9%           |
+| Deepgram, 300 ms (a)  | degraded | 405   | 1,232 | 3,834 | 141          | 5.9%    | 5.1%           |
+| Deepgram, 800 ms      | clean    | 1,055 | 1,347 | 1,576 | 6            | 3.7%    | 2.9%           |
+| Deepgram, 800 ms      | degraded | 961   | 2,311 | 4,649 | 4            | 5.5%    | 4.7%           |
+| sherpa (local), 0.4 s | clean    | 988   | 1,217 | 1,500 | 46           | 16.4%   | 15.3%          |
+| sherpa (local), 0.4 s | degraded | 958   | 1,201 | 1,331 | 93           | 31.7%   | 30.6%          |
+| sherpa (local), 0.8 s | clean    | 1,396 | 1,642 | 1,815 | 10           | 16.4%   | 15.3%          |
+| sherpa (local), 0.8 s | degraded | 1,352 | 1,595 | 1,731 | 10           | 31.7%   | 30.6%          |
+
+Deepgram at 300 ms was run twice (a, b) to check repeatability. p50 and p95 agree within about 55 ms.
+
+**Deepgram's p95 comes from its fallback, not its endpointer.** Split by what ended the turn (300 ms, run b):
+
+| What ended the turn                    | Audio    | Turns | p50   | p95   |
+| -------------------------------------- | -------- | ----- | ----- | ----- |
+| `speech_final` (the 300 ms endpointer) | clean    | 349   | 508   | 595   |
+| `UtteranceEnd` (1 s word-gap fallback) | clean    | 40    | 1,254 | 1,338 |
+| `speech_final`                         | degraded | 361   | 387   | 659   |
+| `UtteranceEnd`                         | degraded | 28    | 1,216 | 2,583 |
+
+- About 10% of lines end on the fallback, which takes about 1.25 s. That alone sets p95.
+- With noise at 800 ms, 119 of 389 degraded lines end on the fallback (88 clean). That's where the 2.3 s p95 comes from. Noise keeps Deepgram from hearing 800 ms of clean silence, so it falls back.
+- A lower `utterance_end_ms` can't fix it: 1,000 ms is Deepgram's minimum.
+
+**What the results say:**
+
+- **Deepgram at 300 ms is the only setting near half a second at p50** (518 ms clean), and it has by far the best transcripts (2.9% normalized WER clean, 5.1% degraded). The cost is early splits on degraded audio: 140 of about 530 turns end mid-line. Each split would trigger a suggestion on half a sentence. The prospect-trigger rules would skip many of those, but not all.
+- **800 ms buys almost nothing on clean audio** (6 vs 4 early splits) for about +540 ms p50. On degraded audio it removes the splits, but the fallback tail gets worse.
+- **sherpa (local) is slower and much less accurate,** but it never sends audio anywhere and its delay is predictable: about the rule2 setting plus 550 ms, with a tight p95. WER doubles on telephone-band audio (16% → 31%). The model was trained on wideband speech.
+- **No setting meets the 1 s goal at p95 end to end** (see the budget below).
+
+### Is "degraded is faster" an artifact? Mostly, yes.
+
+Degraded audio looks faster than clean in every run. Per line, degraded − clean, median:
+
+- Deepgram 300 ms: −125 to −132 ms
+- Deepgram 800 ms: −97 ms
+- sherpa: 0 to 3 ms (mean −36 to −40 ms)
+
+That isn't the endpointer speeding up. It's the ground truth.
+
+- **The telephone band moves the end of speech earlier.** Ground truth is measured on clean audio. Cutting everything above 3.4 kHz removes the quiet tails of words (final "s", "t", breaths). Re-measured on band-limited audio without noise, speech ends **70 ms earlier at p50** (p5 −160 ms, p95 −10 ms), and earlier on 372 of 389 lines. In degraded audio, speech really does end about 70 ms before the clean ground truth says. The endpointer starts counting silence 70 ms sooner and gets credit for it.
+- **Scored against the band-limited ground truth, sherpa's degraded audio is slightly slower,** not faster (rule2 0.8 s, audio time, p50 / p95):
+
+  | Audio                   | vs clean truth | vs band truth |
+  | ----------------------- | -------------- | ------------- |
+  | clean                   | 1,370 / 1,620  | (n/a)         |
+  | band only (no noise)    | 1,360 / 1,600  | 1,430 / 1,690 |
+  | degraded (band + noise) | 1,330 / 1,560  | 1,410 / 1,630 |
+
+  Band-limited and degraded audio take 40–60 ms longer at p50 than clean audio against clean truth. The noise itself changes little: degraded is within about 20 ms of band-only.
+
+- **For Deepgram, the band shift explains about 70 ms of its 125 ms advantage at 300 ms.** The rest comes with the 140 early splits. A split leaves a short last segment, and its final arrives sooner. So degraded "speed" at 300 ms is partly mid-line finals. The band-only variant wasn't run through Deepgram, which would have cost network time. That split between band and noise is an estimate from the sherpa check, not a Deepgram measurement.
+- **Practical reading:** compare clean numbers between settings, and treat degraded numbers as about 70 ms optimistic at p50. The degraded p95 isn't optimistic: noise pushes Deepgram onto its slow fallback.
+
+### Latency budget with endpointing added
+
+The endpointing row is from this spike: **synthetic speech, local runs, 2026-12-02**. The other numbers are the deployed replays of 2026-11-24 (185 suggestions, 379 / 909 ms end to end).
+
+| Provider, setting     | Audio    | Endpointing p50 / p95 | + replay end to end (379 / 909) | ≈ speech ended → rendered, p50 / p95 |
+| --------------------- | -------- | --------------------- | ------------------------------- | ------------------------------------ |
+| Deepgram, 300 ms      | clean    | 518 / 1,258           | 379 / 909                       | **897 / 2,167**                      |
+| Deepgram, 300 ms      | degraded | 395 / 1,177           | 379 / 909                       | **774 / 2,086**                      |
+| Deepgram, 800 ms      | clean    | 1,055 / 1,347         | 379 / 909                       | **1,434 / 2,256**                    |
+| Deepgram, 800 ms      | degraded | 961 / 2,311           | 379 / 909                       | **1,340 / 3,220**                    |
+| sherpa (local), 0.4 s | clean    | 988 / 1,217           | 379 / 909                       | **1,367 / 2,126**                    |
+| sherpa (local), 0.4 s | degraded | 958 / 1,201           | 379 / 909                       | **1,337 / 2,110**                    |
+| sherpa (local), 0.8 s | clean    | 1,396 / 1,642         | 379 / 909                       | **1,775 / 2,551**                    |
+| sherpa (local), 0.8 s | degraded | 1,352 / 1,595         | 379 / 909                       | **1,731 / 2,504**                    |
+
+- **Adding percentiles is an approximation.** The two stages were measured in different runs on different lines, so the sum isn't the percentile of the sum. Two slow stages rarely land on the same line, so the summed p95 is an upper estimate. The p50 sum is closer to what a combined run would show.
+- **Degraded rows are about 70 ms optimistic at p50** (see the artifact above).
+- **Against the 1 s goal (speech ended → first token, 325 / 671 ms in replay):** Deepgram 300 ms is inside it at p50: **843 ms** clean, 720 ms degraded (about 70 ms optimistic, and partly mid-line finals). At p95 it's about 1.9 s, outside. Every other setting is over 1 s even at p50.
+- **No Groq call was made for this table.** It adds the spike's endpointing to the deployed replay numbers. An end-to-end run with STT and Groq together (2–3 calls, because each call uses about 35k of the 200k daily Groq tokens shared with the live site) is pending, and will only run when approved.
+
+### Caveats
+
+- **Synthetic speech.** TTS lines end cleanly, with no trailing "um", no overlap, and the same 600 ms gap every time. Real calls will have more early splits, more fallback endings and a longer tail.
+- **Home uplink.** About 4 Mbit/s up holds roughly 4 real-time 16 kHz streams. A first attempt at 8 calls at once (16 streams) saturated it, and every Deepgram stream timed out. Those results were thrown away.
+  - The harness now records the socket backlog (audio queued but not yet sent). Run a had brief backlogs, 0.15% of sends, up to about 2 s queued once, which probably caused its 2,280 ms clean max. Run b peaked at about 0.2 s, and its p50/p95 match run a within 20 ms and 55 ms.
+- **sherpa decodes on the harness's event loop.** Event-loop delay p99 was 58–82 ms. Chunks went out up to 40–54 ms late at p95 (Deepgram runs: 15 ms). That's why the wall-clock p50 is about 40 ms (38–46) above the audio-time p50. A production setup would decode in a worker thread.
+- **Timer granularity.** On Windows timers are about 15 ms, so individual delays carry ±15 ms of jitter. That's small next to the differences above.
+- **One call pattern.** gwenshap calls are scripted sales conversations, with long rep lines and short prospect lines. Results are pooled over both speakers.
+
+### Reproducing
+
+Commands, model downloads and the dataset rules are in `spikes/stt/README.md`.
+
+- **Results:** `data/stt-spike/harness-<provider>-<setting>-<tag>-<time>.{jsonl,summary.json}`, one JSON line per final with `speech_ended_at`, `finalAt`, the matched line and what ended the turn. Plus `degraded-check.log`.
+- **Running it:**
+  - `npm run harness -- --provider deepgram --setting 300 --concurrency 2`
+  - `npm run degraded-check`
+  - Both run in `spikes/stt/`, outside the pnpm workspace.
+
+### Future work: speculating on interim transcripts
+
+Endpointing is now the largest stage in the budget, bigger than the model's time to first token. The way around it is to stop waiting for it.
+
+- **Start the suggestion request on a stable interim** instead of the final: for example, when the interim text hasn't changed for about 200 ms, or when Deepgram sends `speech_final` candidates.
+- **Discard the speculative answer** if the final text differs materially, or if the speaker keeps talking.
+- **What it could buy:** most of the 300–1,000 ms of endpointing would overlap with the model's 320 ms time to first token.
+- **What it costs:**
+  - Wasted model calls on lines that keep going. That matters against the 200k-token daily Groq limit.
+  - A risk of answering half a sentence. On degraded audio at 300 ms, 140 of about 530 turns were already early splits.
+  - Two new numbers to track: the speculation hit rate, and tokens per shown suggestion.
+- **It needs a new timestamp** for when the speculative request was sent. `utterance_end_at` would keep meaning "final transcript arrived".
+- **Not built.** It should be measured on real (consented, licensed) or synthetic speech the same way as above before it's trusted.

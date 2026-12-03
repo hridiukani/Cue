@@ -2,7 +2,7 @@
 
 **Cue is a real-time coach for sales calls.** While a rep talks to a prospect, Cue transcribes both sides and, the moment the prospect stops speaking, streams **one short line the rep could say next**, aiming for the first words on screen in under a second. Every suggestion records five timestamps from "the prospect stopped talking" to "painted in the rep's browser", so latency is measured per stage rather than guessed. Quality is measured too, by an offline eval harness with deterministic checks and an LLM judge. Today Cue replays real recorded calls as if they were live; live speech-to-text is the next step.
 
-> **Status:** replay-based. Calls come from public datasets and are played back on their original timeline, so the latency numbers below **exclude speech-to-text** ([docs/latency.md](docs/latency.md)).
+> **Status:** replay-based. Calls come from public datasets and are played back on their original timeline, so the latency numbers below **exclude speech-to-text**. A local spike measured speech-to-text endpointing on **synthetic speech only** (not real-call audio). It adds roughly 0.4–1.4 s at p50, depending on provider and setting ([docs/latency.md](docs/latency.md#speech-to-text-spike-synthetic-speech)).
 
 ## Screenshots
 
@@ -57,15 +57,15 @@ The goal is the **first words of a suggestion on screen in under a second** afte
 
 Measured numbers come from the app's `/latency` page: p50/p95 over my own replays, seeded demo rows excluded, with the sample count shown.
 
-| Stage                         | From → to                                             | p50             | p95             |
-| ----------------------------- | ----------------------------------------------------- | --------------- | --------------- |
-| STT endpointing               | prospect stops speaking → transcriber emits the final | ‹not built yet› | ‹not built yet› |
-| Cue pipeline                  | `utterance_end` → `suggestion_request_sent`           | 6 ms            | 13 ms           |
-| Network + time to first token | `suggestion_request_sent` → `first_token`             | 320 ms          | 599 ms          |
-| Rest of the line              | `first_token` → `last_token`                          | 22 ms           | 30 ms           |
-| Delivery + render             | `last_token` → `rendered_in_client`                   | 28 ms           | 37 ms           |
-| **Line ended → first token**  | `utterance_end` → `first_token`                       | **325 ms**      | **671 ms**      |
-| **End to end**                | `utterance_end` → `rendered_in_client`                | **379 ms**      | **909 ms**      |
+| Stage                         | From → to                                             | p50          | p95              |
+| ----------------------------- | ----------------------------------------------------- | ------------ | ---------------- |
+| STT endpointing (synthetic)¹  | prospect stops speaking → transcriber emits the final | 518 / 395 ms | 1,258 / 1,177 ms |
+| Cue pipeline                  | `utterance_end` → `suggestion_request_sent`           | 6 ms         | 13 ms            |
+| Network + time to first token | `suggestion_request_sent` → `first_token`             | 320 ms       | 599 ms           |
+| Rest of the line              | `first_token` → `last_token`                          | 22 ms        | 30 ms            |
+| Delivery + render             | `last_token` → `rendered_in_client`                   | 28 ms        | 37 ms            |
+| **Line ended → first token**  | `utterance_end` → `first_token`                       | **325 ms**   | **671 ms**       |
+| **End to end**                | `utterance_end` → `rendered_in_client`                | **379 ms**   | **909 ms**       |
 
 **Samples:** 185 suggestions with all five timestamps, out of 190 requested.
 
@@ -83,7 +83,10 @@ Measured numbers come from the app's `/latency` page: p50/p95 over my own replay
 
 **How to read it:**
 
-- **STT endpointing isn't built yet.** In replay, `utterance_end` is when the transcript line is emitted. Real speech-to-text will add its endpointing delay in front of every other stage.
+- ¹ **STT endpointing is from a local spike on synthetic speech (text-to-speech), not real calls, and isn't in the totals.** The values are Deepgram `nova-3` with 300 ms endpointing, given as clean / telephone-degraded audio, over 20 calls and 389 lines (2026-12-02). In replay, `utterance_end` is when the transcript line is emitted, so endpointing comes in front of every other stage.
+  - Added to the replay totals, speech ended → first token is about 843 ms at p50 and about 1.9 s at p95 (clean).
+  - The local model (sherpa-onnx) and the 800 ms setting are slower.
+  - Full tables, the degraded-audio artifact and the caveats are in [docs/latency.md](docs/latency.md#speech-to-text-spike-synthetic-speech).
 - **Network isn't a separate column, because it can't be measured separately.**
   - Server → Groq is inside "time to first token".
   - Server → browser is inside "delivery + render".

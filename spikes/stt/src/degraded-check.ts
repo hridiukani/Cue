@@ -82,7 +82,7 @@ function lineEnd(x: Float32Array, sr: number, startMs: number, endMs: number): n
   const a = Math.max(0, Math.round(((startMs - 200) / 1000) * sr));
   const b = Math.min(x.length, Math.round(((endMs + 300) / 1000) * sr));
   const span = voicedSpan(x.subarray(a, b), sr);
-  return span ? ((a + span.end) / sr) * 1000 : endMs;
+  return span ? Math.round(((a + span.end) / sr) * 1000) : endMs;
 }
 
 const root = path.join(cfg.blobDir, 'synthetic', ...args.dataset.split('/'));
