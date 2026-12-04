@@ -2,6 +2,7 @@ import { type Db, getSessionUser, setSuggestionFeedback } from '@cue/db';
 import {
   CLOSE_CODE,
   type ClientMessage,
+  LIVE_AUDIO,
   parseClientMessage,
   PROTOCOL_VERSION,
   type ServerMessageBody,
@@ -12,6 +13,21 @@ import type { ReplaySession, Sink } from '../session/replay-session';
 import type { SessionManager } from '../session/session-manager';
 
 export const HELLO_TIMEOUT_MS = 5000;
+
+/**
+ * Live audio budget: 1.5x real time, averaged over 5 s (a token bucket). A
+ * client can't push extra audio to the speech-to-text service on our account.
+ */
+const AUDIO_BYTES_PER_MS = (LIVE_AUDIO.sampleRate * 2) / 1000;
+export const AUDIO_RATE_FACTOR = 1.5;
+export const AUDIO_BUCKET_BYTES = AUDIO_BYTES_PER_MS * AUDIO_RATE_FACTOR * 5000;
+
+function frameToBytes(data: unknown): Uint8Array | null {
+  if (Buffer.isBuffer(data)) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (Array.isArray(data) && data.every((d) => Buffer.isBuffer(d))) return Buffer.concat(data);
+  return null;
+}
 
 /**
  * The parts of a `ws` WebSocket we use. Structural, so it doesn't matter which
@@ -79,16 +95,70 @@ export function handleConnection(socket: SocketLike, deps: ConnectionDeps): void
     if (session && session !== next) await session.detach();
     session = next;
     next.attach(sink);
+    const info = next.info;
+    if (info.mode === 'live') {
+      send({
+        type: 'liveSession',
+        sessionId: next.id,
+        title: info.title,
+        speaker: next.live?.speaker ?? 'rep',
+        sttProvider: info.sttProvider,
+        capabilities: next.capabilities,
+        suggestions: next.suggestionsInfo,
+      });
+      return;
+    }
     send({
       type: 'session',
       sessionId: next.id,
-      recordingId: next.info.recordingId,
-      title: next.info.title,
-      durationMs: next.info.durationMs,
-      timing: next.info.timing,
+      recordingId: info.recordingId,
+      title: info.title,
+      durationMs: info.durationMs,
+      timing: info.timing,
       capabilities: next.capabilities,
       suggestions: next.suggestionsInfo,
     });
+  };
+
+  const onStartLive = async (uid: string, playbookId: string | null) => {
+    const r = await deps.manager.startLive(uid, playbookId);
+    if (!r.ok) {
+      if (r.error === 'playbook_not_found') fail('not_found', 'Playbook not found.');
+      else if (r.error === 'provider_unavailable')
+        fail('internal', 'The speech-to-text service is unavailable. Try again shortly.');
+      else fail('invalid_state', 'Live microphone mode is off on this server.');
+      return;
+    }
+    await switchTo(r.session);
+    r.session.sendState();
+  };
+
+  // Live audio: token bucket for the rate limit (see AUDIO_BUCKET_BYTES).
+  let audioTokens = AUDIO_BUCKET_BYTES;
+  let audioRefilledAt = deps.clock.now();
+  /** One binary frame. Only for a live session with live mode on; otherwise closes, as before. */
+  const onAudio = (bytes: Uint8Array | null): void => {
+    const live = session?.live;
+    if (!userId || !deps.manager.liveMicEnabled || !live || bytes === null) {
+      close(CLOSE_CODE.unauthorized, 'only text frames are accepted');
+      return;
+    }
+    if (bytes.byteLength > LIVE_AUDIO.maxFrameBytes || bytes.byteLength % 2 !== 0) {
+      close(CLOSE_CODE.messageTooLarge, 'bad audio frame');
+      return;
+    }
+    const now = deps.clock.now();
+    audioTokens = Math.min(
+      AUDIO_BUCKET_BYTES,
+      audioTokens + (now - audioRefilledAt) * AUDIO_BYTES_PER_MS * AUDIO_RATE_FACTOR,
+    );
+    audioRefilledAt = now;
+    audioTokens -= bytes.byteLength;
+    if (audioTokens < 0) {
+      close(CLOSE_CODE.audioTooFast, 'audio faster than real time');
+      return;
+    }
+    session?.pushAudio(bytes); // forwarded, never kept or logged
   };
 
   const onHello = async (ticket: string): Promise<void> => {
@@ -212,7 +282,19 @@ export function handleConnection(socket: SocketLike, deps: ConnectionDeps): void
       return;
     }
     if (msg.type === 'startLive' || msg.type === 'setSpeaker') {
-      fail('invalid_state', 'Live microphone mode is off on this server.');
+      if (!deps.manager.liveMicEnabled) {
+        fail('invalid_state', 'Live microphone mode is off on this server.');
+        return;
+      }
+      if (msg.type === 'startLive') {
+        await onStartLive(uid, msg.playbookId ?? null);
+        return;
+      }
+      if (!session?.live) {
+        fail('invalid_state', 'No live microphone session is running.');
+        return;
+      }
+      session.setSpeaker(msg.speaker);
       return;
     }
     const current = session;
@@ -231,7 +313,13 @@ export function handleConnection(socket: SocketLike, deps: ConnectionDeps): void
   // Process messages one at a time, in order.
   let chain = Promise.resolve();
   socket.on('message', (data, isBinary) => {
-    const raw = isBinary ? null : frameToString(data);
+    if (isBinary) {
+      // Handled at once, in arrival order with setSpeaker (below), so a role switch
+      // lands on the right frame and arrival times aren't delayed by the queue.
+      onAudio(frameToBytes(data));
+      return;
+    }
+    const raw = frameToString(data);
     if (raw === null) {
       close(CLOSE_CODE.unauthorized, 'only text frames are accepted');
       return;
@@ -244,8 +332,14 @@ export function handleConnection(socket: SocketLike, deps: ConnectionDeps): void
       else fail('bad_request', parsed.error);
       return;
     }
+    const msg = parsed.message;
+    const live = session?.live;
+    if (msg.type === 'setSpeaker' && live && deps.manager.liveMicEnabled && userId) {
+      session?.setSpeaker(msg.speaker); // synchronous: stays in order with the audio frames
+      return;
+    }
     chain = chain
-      .then(() => handle(parsed.message))
+      .then(() => handle(msg))
       .catch((err: unknown) => {
         deps.log.error({ err }, 'websocket handler failed');
         fail('internal', 'Something went wrong.');

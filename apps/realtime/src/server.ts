@@ -46,7 +46,14 @@ export function buildServer(config: RealtimeConfig, deps: ServerDeps): RealtimeS
       config: { model: config.groq.model, ...config.suggestions },
     },
     config.stt,
+    config.liveMic,
   );
+  if (config.liveMic) {
+    app.log.warn(
+      { provider: 'deepgram', maxSuggestionsPerSession: config.liveMic.maxSuggestionsPerSession },
+      "live microphone mode is ON (local only): the browser's mic audio goes to Deepgram; audio is never stored",
+    );
+  }
   if (config.stt) {
     app.log.warn(
       { provider: config.stt.provider, variant: config.stt.variant },

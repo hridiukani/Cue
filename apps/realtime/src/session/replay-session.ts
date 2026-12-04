@@ -1,6 +1,7 @@
-import type { ServerMessageBody, SessionState, Speed } from '@cue/shared';
+import type { ServerMessageBody, SessionState, Speaker, Speed } from '@cue/shared';
 import type { Clock, TimerHandle } from '../clock';
 import type { CallSource, SourceEvent } from '../sources/call-source';
+import { LiveSource } from '../sources/live-source';
 import type { SuggestionEngine } from '../suggestions/engine';
 import type { WindowUtterance } from '@cue/suggest';
 import { BACKPRESSURE, shouldSend, slowClientAction } from './backpressure';
@@ -25,15 +26,28 @@ export interface SessionStore {
   end(status: 'ended' | 'failed', positionMs: number): Promise<boolean>;
 }
 
-export interface SessionInfo {
+interface SessionInfoBase {
   sessionId: string;
-  recordingId: string;
   /** The user's playbook for suggestions, if one was chosen. */
   playbookId: string | null;
   title: string;
+}
+
+export interface ReplayInfo extends SessionInfoBase {
+  mode: 'replay';
+  recordingId: string;
   durationMs: number;
   timing: 'real' | 'estimated';
 }
+
+/** A local live microphone session (CUE_LIVE_MIC): no recording, no duration. */
+export interface LiveInfo extends SessionInfoBase {
+  mode: 'live';
+  /** Where the mic audio goes, shown to the person. */
+  sttProvider: string;
+}
+
+export type SessionInfo = ReplayInfo | LiveInfo;
 
 type FinalEvent = Extract<SourceEvent, { type: 'final' }>;
 
@@ -47,7 +61,14 @@ const NO_SUGGESTIONS: SuggestionsInfo = { available: false, model: null, playboo
 /** Conversation kept in memory for the prompt's sliding window (a little more than it needs). */
 const HISTORY_KEEP = 50;
 type PauseReason =
-  'user' | 'client_slow' | 'persist_failed' | 'db_backlog' | 'disconnected' | 'shutdown';
+  | 'user'
+  | 'client_slow'
+  | 'persist_failed'
+  | 'db_backlog'
+  | 'disconnected'
+  | 'shutdown'
+  /** Live only: the speech-to-text stream failed (retryable; "Resume" clears it). */
+  | 'source_error';
 
 const MAX_QUEUE = 50;
 const RESUME_QUEUE = 10;
@@ -102,6 +123,8 @@ export class ReplaySession {
       /** Saved conversation so far (resume), oldest first, for the suggestion window. */
       history?: readonly WindowUtterance[];
       onFinished?: (s: ReplaySession) => void;
+      /** A final was saved (live mode records its timing in the results file). */
+      onFinalSaved?: (e: FinalEvent, utteranceId: string) => void;
       /** Omit to run without suggestions. The create function gets a send function bound to this session. */
       suggestions?: {
         info: SuggestionsInfo;
@@ -117,12 +140,14 @@ export class ReplaySession {
         this.sink?.send(body);
       }) ?? null;
     this.onFinished = opts.onFinished;
+    this.onFinalSaved = opts.onFinalSaved;
     this.unsubscribe = source.on((e) => {
       this.onSourceEvent(e);
     });
   }
 
   private readonly onFinished: ((s: ReplaySession) => void) | undefined;
+  private readonly onFinalSaved: ((e: FinalEvent, utteranceId: string) => void) | undefined;
 
   get id(): string {
     return this.info.sessionId;
@@ -134,6 +159,34 @@ export class ReplaySession {
     if (this.terminal) return this.terminal;
     return this.source.playing ? 'playing' : 'paused';
   }
+  /** The live microphone source, or null for a replay. */
+  get live(): LiveSource | null {
+    return this.source instanceof LiveSource ? this.source : null;
+  }
+
+  /** Live only: one mic frame from the browser (dropped unless playing). */
+  pushAudio(pcm: Uint8Array): void {
+    if (this.terminal) return;
+    this.live?.pushAudio(pcm);
+  }
+
+  /** Live only: the person now speaks as `speaker`; confirms it to the browser. */
+  setSpeaker(speaker: Speaker): void {
+    const live = this.live;
+    if (!live || this.terminal) return;
+    live.setSpeaker(speaker);
+    this.sink?.send({ type: 'speaker', speaker: live.speaker });
+  }
+
+  /** A status message to the browser, if one is attached. */
+  sendStatus(
+    level: 'info' | 'warning' | 'error',
+    code: 'audio_backlog' | 'suggestion_cap',
+    message: string,
+  ): void {
+    this.sink?.send({ type: 'status', level, code, message, retryable: false });
+  }
+
   /** What the browser is told about suggestions for this session. */
   get suggestionsInfo(): SuggestionsInfo {
     return this.suggestions;
@@ -172,6 +225,7 @@ export class ReplaySession {
   play(): void {
     if (this.terminal) return;
     this.pauseReasons.delete('user');
+    this.pauseReasons.delete('source_error'); // live: "Resume" after the speech-to-text stream failed
     if (this.pauseReasons.delete('persist_failed')) void this.drain(); // "Retry"
     this.maybeResume();
     this.sendState();
@@ -283,6 +337,20 @@ export class ReplaySession {
         return;
       }
       case 'error': {
+        if (this.source.kind === 'live' && e.retryable) {
+          // Live: pause and let the person retry. (Replay errors still end the session.)
+          this.pauseFor('source_error');
+          // The source already stopped itself, so pauseFor saw nothing playing: say so here.
+          this.sendState();
+          this.sink?.send({
+            type: 'status',
+            level: 'error',
+            code: 'source_error',
+            message: e.message,
+            retryable: true,
+          });
+          return;
+        }
         this.sink?.send({
           type: 'status',
           level: 'error',
@@ -327,6 +395,7 @@ export class ReplaySession {
             endMs: head.endMs,
           });
           this.afterFinalSent(head, saved.id);
+          this.onFinalSaved?.(head, saved.id);
           await this.store.savePosition(this.safePosition());
           this.lastPositionSaveAt = this.clock.now();
           if (this.queue.length <= RESUME_QUEUE && this.pauseReasons.delete('db_backlog')) {
