@@ -24,6 +24,7 @@ describe('loadConfig', () => {
       },
       suggestions: { firstTokenTimeoutMs: 1500, totalTimeoutMs: 5000 },
       stt: null,
+      liveMic: null,
     });
   });
 
@@ -86,6 +87,43 @@ describe('loadConfig', () => {
         variant: 'degraded',
         local: { rule2MinTrailingSilenceS: 0.4 },
       });
+    });
+  });
+
+  describe('live microphone flag', () => {
+    it('is off by default, and off means no live config at all', () => {
+      expect(loadConfig(REQUIRED).liveMic).toBeNull();
+      expect(loadConfig({ ...REQUIRED, CUE_LIVE_MIC: 'off' }).liveMic).toBeNull();
+    });
+
+    it('refuses anything but off in production, even with a key', () => {
+      expect(() =>
+        loadConfig({
+          ...REQUIRED,
+          NODE_ENV: 'production',
+          CUE_LIVE_MIC: 'on',
+          DEEPGRAM_API_KEY: 'dg-test',
+        }),
+      ).toThrow(/CUE_LIVE_MIC must be off in production/);
+      expect(loadConfig({ ...REQUIRED, NODE_ENV: 'production' }).liveMic).toBeNull();
+    });
+
+    it('rejects values other than off and on', () => {
+      expect(() => loadConfig({ ...REQUIRED, CUE_LIVE_MIC: 'true' })).toThrow(/CUE_LIVE_MIC/);
+    });
+
+    it('requires a Deepgram key and always uses Deepgram at the spike setting', () => {
+      expect(() => loadConfig({ ...REQUIRED, CUE_LIVE_MIC: 'on' })).toThrow(/DEEPGRAM_API_KEY/);
+      const c = loadConfig({ ...REQUIRED, CUE_LIVE_MIC: 'on', DEEPGRAM_API_KEY: 'dg-test' });
+      expect(c.liveMic?.stt).toMatchObject({
+        provider: 'deepgram',
+        cloud: true,
+        deepgram: { apiKey: 'dg-test', model: 'nova-3', endpointingMs: 300 },
+      });
+      expect(c.liveMic?.maxSuggestionsPerSession).toBe(15);
+      expect(c.liveMic?.resultsDir).toMatch(/live-mic$/);
+      // Independent of the replay spike flag.
+      expect(c.stt).toBeNull();
     });
   });
 

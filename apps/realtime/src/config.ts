@@ -79,6 +79,17 @@ const EnvSchema = z
       .string()
       .min(1)
       .default(path.join(repoRoot, 'spikes', 'stt', 'src', 'providers', 'index.ts')),
+
+    // Live microphone mode (docs/live-mic.md). Off by default; refused in production.
+    // When on, the browser can stream the person's own mic to Deepgram (STT_DEEPGRAM_*).
+    CUE_LIVE_MIC: z.enum(['off', 'on']).default('off'),
+    // Timing results (speech_ended_at per line). Never audio, never transcript text.
+    LIVE_RESULTS_DIR: z
+      .string()
+      .min(1)
+      .default(path.join(repoRoot, 'data', 'live-mic')),
+    // Suggestion requests per live session; protects the Groq daily token limit.
+    LIVE_MAX_SUGGESTIONS: z.coerce.number().int().min(1).max(100).default(15),
   })
   .superRefine((e, ctx) => {
     if (e.NODE_ENV === 'production' && e.CUE_STT_PROVIDER !== 'off') {
@@ -87,6 +98,20 @@ const EnvSchema = z
         path: ['CUE_STT_PROVIDER'],
         message:
           'the speech-to-text spike is local-only: CUE_STT_PROVIDER must be off in production',
+      });
+    }
+    if (e.NODE_ENV === 'production' && e.CUE_LIVE_MIC !== 'off') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['CUE_LIVE_MIC'],
+        message: 'live microphone mode is local-only: CUE_LIVE_MIC must be off in production',
+      });
+    }
+    if (e.CUE_LIVE_MIC === 'on' && !e.DEEPGRAM_API_KEY) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['DEEPGRAM_API_KEY'],
+        message: 'DEEPGRAM_API_KEY is required when CUE_LIVE_MIC=on',
       });
     }
     if (e.CUE_STT_PROVIDER === 'deepgram' && !e.DEEPGRAM_API_KEY) {
@@ -113,6 +138,14 @@ export interface SttConfig {
   providerModule: string;
 }
 
+/** Live microphone settings; null when CUE_LIVE_MIC=off (the default). */
+export interface LiveMicConfig {
+  /** Always Deepgram (cloud), loaded from the spike's provider module. */
+  stt: SttConfig & { provider: 'deepgram'; cloud: true };
+  resultsDir: string;
+  maxSuggestionsPerSession: number;
+}
+
 type Env = z.infer<typeof EnvSchema>;
 
 export interface RealtimeConfig {
@@ -128,6 +161,7 @@ export interface RealtimeConfig {
   groq: { apiKey: string | undefined; model: string; baseUrl: string };
   suggestions: { firstTokenTimeoutMs: number; totalTimeoutMs: number };
   stt: SttConfig | null;
+  liveMic: LiveMicConfig | null;
 }
 
 /** Load the repo-root .env into process.env if it exists. Real env vars win. */
@@ -146,6 +180,21 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     throw new Error(`Invalid apps/realtime env:\n${z.prettifyError(parsed.error)}`);
   }
   const e = parsed.data;
+  const sttCommon = {
+    variant: e.STT_AUDIO_VARIANT,
+    deepgram: {
+      apiKey: e.DEEPGRAM_API_KEY,
+      model: e.STT_DEEPGRAM_MODEL,
+      endpointingMs: e.STT_DEEPGRAM_ENDPOINTING_MS,
+    },
+    local: {
+      rule2MinTrailingSilenceS: e.STT_LOCAL_RULE2_S,
+      modelsDir: path.resolve(e.STT_MODELS_DIR),
+    },
+    blobDir: path.resolve(e.STT_BLOB_DIR),
+    resultsDir: path.resolve(e.STT_RESULTS_DIR),
+    providerModule: path.resolve(e.STT_PROVIDER_MODULE),
+  };
   return {
     nodeEnv: e.NODE_ENV,
     host: e.REALTIME_HOST,
@@ -163,22 +212,14 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     stt:
       e.CUE_STT_PROVIDER === 'off'
         ? null
+        : { ...sttCommon, provider: e.CUE_STT_PROVIDER, cloud: e.CUE_STT_PROVIDER !== 'local' },
+    liveMic:
+      e.CUE_LIVE_MIC === 'off'
+        ? null
         : {
-            provider: e.CUE_STT_PROVIDER,
-            cloud: e.CUE_STT_PROVIDER !== 'local',
-            variant: e.STT_AUDIO_VARIANT,
-            deepgram: {
-              apiKey: e.DEEPGRAM_API_KEY,
-              model: e.STT_DEEPGRAM_MODEL,
-              endpointingMs: e.STT_DEEPGRAM_ENDPOINTING_MS,
-            },
-            local: {
-              rule2MinTrailingSilenceS: e.STT_LOCAL_RULE2_S,
-              modelsDir: path.resolve(e.STT_MODELS_DIR),
-            },
-            blobDir: path.resolve(e.STT_BLOB_DIR),
-            resultsDir: path.resolve(e.STT_RESULTS_DIR),
-            providerModule: path.resolve(e.STT_PROVIDER_MODULE),
+            stt: { ...sttCommon, provider: 'deepgram', cloud: true },
+            resultsDir: path.resolve(e.LIVE_RESULTS_DIR),
+            maxSuggestionsPerSession: e.LIVE_MAX_SUGGESTIONS,
           },
   };
 }
