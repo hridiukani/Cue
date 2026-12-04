@@ -21,6 +21,33 @@ describe('parseServerConfig', () => {
       allowedGithubLogins: null,
       audioPlayback: true,
       blobStoreDir: undefined,
+      liveMic: false,
+    });
+  });
+
+  describe('CUE_LIVE_MIC (live microphone mode)', () => {
+    it('is off by default', () => {
+      expect(parseServerConfig(env).liveMic).toBe(false);
+      expect(parseServerConfig({ ...env, NODE_ENV: 'production' }).liveMic).toBe(false);
+    });
+
+    it('turns on in local development', () => {
+      expect(
+        parseServerConfig({ ...env, CUE_LIVE_MIC: 'on', NODE_ENV: 'development' }).liveMic,
+      ).toBe(true);
+    });
+
+    it('is refused in production and on Vercel', () => {
+      expect(() =>
+        parseServerConfig({ ...env, CUE_LIVE_MIC: 'on', NODE_ENV: 'production' }),
+      ).toThrow(/CUE_LIVE_MIC must be off in production/);
+      expect(() => parseServerConfig({ ...env, CUE_LIVE_MIC: 'on', VERCEL: '1' })).toThrow(
+        /CUE_LIVE_MIC/,
+      );
+    });
+
+    it('rejects values other than off and on', () => {
+      expect(() => parseServerConfig({ ...env, CUE_LIVE_MIC: 'yes' })).toThrow(/CUE_LIVE_MIC/);
     });
   });
 
