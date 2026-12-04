@@ -15,8 +15,7 @@ type Body = ServerMessage extends infer M
     ? Omit<M, 'seq' | 'serverTs'>
     : never
   : never;
-const server = (message: Body): LiveAction =>
-  ({ type: 'server', message: { ...message, ...env } });
+const server = (message: Body): LiveAction => ({ type: 'server', message: { ...message, ...env } });
 const run = (actions: LiveAction[], from: LiveState = initialLiveState()) =>
   actions.reduce(liveReducer, from);
 

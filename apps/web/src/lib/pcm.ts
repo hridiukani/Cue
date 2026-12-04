@@ -20,8 +20,8 @@ export class PcmChunker {
   private filled = 0;
 
   /** Add samples; returns every complete frame (each a fresh 640-byte buffer). */
-  push(samples: Float32Array): Uint8Array[] {
-    const frames: Uint8Array[] = [];
+  push(samples: Float32Array): Uint8Array<ArrayBuffer>[] {
+    const frames: Uint8Array<ArrayBuffer>[] = [];
     for (const sample of samples) {
       this.pending[this.filled++] = floatToInt16(sample);
       if (this.filled === FRAME_SAMPLES) {
