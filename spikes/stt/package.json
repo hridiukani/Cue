@@ -10,7 +10,8 @@
     "harness": "tsx src/harness.ts",
     "degraded-check": "tsx src/degraded-check.ts",
     "speculation-check": "tsx src/speculation-check.ts",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test src/providers/deepgram-turns.test.ts"
   },
   "dependencies": {
     "postgres": "^4.1.1",

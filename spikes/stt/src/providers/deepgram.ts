@@ -1,34 +1,12 @@
 import WebSocket from 'ws';
-import { z } from 'zod';
 import type { SttProvider, SttStream } from '../../../../apps/realtime/src/sources/stt/provider';
 import { floatToInt16 } from '../../../../apps/realtime/src/sources/stt/wav';
+import { DeepgramTurns, ErrorSchema, MessageSchema, type DeepgramMessage } from './deepgram-turns';
 
 const LISTEN_URL = 'wss://api.deepgram.com/v1/listen';
 /** Deepgram closes a stream after ~10 s without audio; keep it open while paused. */
 const KEEPALIVE_MS = 4000;
 const CLOSE_TIMEOUT_MS = 8000;
-
-// Third-party responses are validated (only the fields we use).
-const ResultsSchema = z.object({
-  type: z.literal('Results'),
-  is_final: z.boolean().optional(),
-  speech_final: z.boolean().optional(),
-  channel: z.object({
-    alternatives: z.array(z.object({ transcript: z.string() })).min(1),
-  }),
-});
-const UtteranceEndSchema = z.object({ type: z.literal('UtteranceEnd') });
-const ErrorSchema = z.object({
-  type: z.literal('Error'),
-  description: z.string().optional(),
-  message: z.string().optional(),
-});
-const MessageSchema = z.union([
-  ResultsSchema,
-  UtteranceEndSchema,
-  ErrorSchema,
-  z.object({ type: z.string() }).loose(), // Metadata, SpeechStarted, ...
-]);
 
 export interface DeepgramOptions {
   apiKey: string;
@@ -43,8 +21,13 @@ export interface DeepgramOptions {
  * Deepgram live streaming (cloud). Only ever receives synthetic speech:
  * SttSource runs the cloud privacy guard before any stream opens.
  *
- * Turn text: is_final segments are accumulated; the turn ends (our "final") on
- * speech_final, or on UtteranceEnd if speech_final never came.
+ * Turns (DeepgramTurns): is_final segments are accumulated; the turn ends (our
+ * "final") on speech_final, on UtteranceEnd if speech_final never came, or on
+ * the answer to flush() (Deepgram Finalize). Finals carry word timestamps.
+ *
+ * Also used by live microphone mode (CUE_LIVE_MIC), where the audio is the
+ * person's own voice and arrives as PCM16 (pushPcm16). Audio is only forwarded:
+ * never stored or logged.
  */
 /**
  * Bytes queued in the socket but not yet sent, sampled after every send. A
@@ -85,7 +68,7 @@ export function createDeepgramProvider(
         const ws = new WebSocket(`${LISTEN_URL}?${params.toString()}`, {
           headers: { Authorization: `Token ${opts.apiKey}` },
         });
-        let turn = ''; // is_final segments of the current turn
+        const turns = new DeepgramTurns();
         let opened = false;
         let closing = false;
         let lastAudioAt = Date.now();
@@ -93,10 +76,15 @@ export function createDeepgramProvider(
         let closedResolve: (() => void) | null = null;
         const closed = new Promise<void>((r) => (closedResolve = r));
 
-        const endTurn = (via: string) => {
-          const text = turn.trim();
-          turn = '';
-          if (text) onResult({ kind: 'final', text, via });
+        const emit = (results: ReturnType<DeepgramTurns['end']>) => {
+          for (const r of results) onResult(r);
+        };
+        const sendAudio = (buf: Buffer | Uint8Array) => {
+          ws.send(buf);
+          lastAudioAt = Date.now();
+          diag.sends++;
+          diag.maxBufferedBytes = Math.max(diag.maxBufferedBytes, ws.bufferedAmount);
+          if (ws.bufferedAmount > (sampleRate * 2) / 10) diag.backloggedSends++;
         };
 
         ws.on('open', () => {
@@ -113,12 +101,18 @@ export function createDeepgramProvider(
               for (let i = 0; i < samples.length; i++) {
                 buf.writeInt16LE(floatToInt16(samples[i] ?? 0), i * 2);
               }
-              ws.send(buf);
-              lastAudioAt = Date.now();
-              diag.sends++;
-              diag.maxBufferedBytes = Math.max(diag.maxBufferedBytes, ws.bufferedAmount);
-              if (ws.bufferedAmount > (sampleRate * 2) / 10) diag.backloggedSends++;
+              sendAudio(buf);
             },
+            pushPcm16: (pcm) => {
+              if (closing || ws.readyState !== WebSocket.OPEN) return;
+              sendAudio(pcm);
+            },
+            flush: () => {
+              if (!closing && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'Finalize' }));
+              }
+            },
+            bufferedBytes: () => ws.bufferedAmount,
             close: async () => {
               if (!closing) {
                 closing = true;
@@ -137,28 +131,11 @@ export function createDeepgramProvider(
 
         ws.on('message', (data, isBinary) => {
           if (isBinary) return;
-          let parsed: z.infer<typeof MessageSchema>;
+          let parsed: DeepgramMessage;
           try {
             parsed = MessageSchema.parse(JSON.parse(data.toString()));
           } catch (err) {
             onError(new Error(`${label}: unexpected Deepgram message (${String(err)})`));
-            return;
-          }
-          const results = ResultsSchema.safeParse(parsed);
-          if (results.success) {
-            const r = results.data;
-            const text = r.channel.alternatives[0]?.transcript.trim() ?? '';
-            if (r.is_final) {
-              if (text) turn = turn ? `${turn} ${text}` : text;
-              if (r.speech_final) endTurn('speech_final');
-              else if (turn) onResult({ kind: 'interim', text: turn });
-            } else if (text || turn) {
-              onResult({ kind: 'interim', text: turn ? `${turn} ${text}` : text });
-            }
-            return;
-          }
-          if (UtteranceEndSchema.safeParse(parsed).success) {
-            endTurn('utterance_end');
             return;
           }
           const error = ErrorSchema.safeParse(parsed);
@@ -168,7 +145,9 @@ export function createDeepgramProvider(
                 `${label}: Deepgram error: ${error.data.description ?? error.data.message ?? 'unknown'}`,
               ),
             );
+            return;
           }
+          emit(turns.onMessage(parsed));
         });
 
         ws.on('error', (err) => {
@@ -178,7 +157,7 @@ export function createDeepgramProvider(
 
         ws.on('close', (code, reason) => {
           if (keepalive) clearInterval(keepalive);
-          endTurn('flush'); // anything finalized but not yet ended
+          emit(turns.end('flush')); // anything finalized but not yet ended
           if (opened && !closing) {
             onError(
               new Error(`${label}: Deepgram closed the stream (${code} ${reason.toString()})`),

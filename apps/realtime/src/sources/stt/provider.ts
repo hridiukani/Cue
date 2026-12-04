@@ -16,11 +16,24 @@ export type SttResult =
       text: string;
       /** What ended the turn, for analysis, e.g. "speech_final", "utterance_end", "endpoint", "flush". */
       via?: string;
+      /**
+       * Where the turn's speech starts and ends, in ms of audio since the stream
+       * opened, as the provider reports it (e.g. Deepgram word timestamps).
+       * Optional: providers without timestamps leave them out.
+       */
+      startMs?: number;
+      speechEndMs?: number;
     };
 
 export interface SttStream {
   /** Mono float samples at the stream's sample rate, sent in real time. */
   push(samples: Float32Array): void;
+  /** Optional: mono 16-bit little-endian PCM as received (live mic), without converting twice. */
+  pushPcm16?(pcm: Uint8Array): void;
+  /** Optional: end the current turn now (the provider emits its final), e.g. on a speaker switch. */
+  flush?(): void;
+  /** Optional: bytes queued on the way to the provider (a growing value means the uplink is behind). */
+  bufferedBytes?(): number;
   /** Flush (the provider may emit a last final) and close. Resolves once nothing more will arrive. */
   close(): Promise<void>;
 }
