@@ -6,7 +6,10 @@ import { type Call, calls, recordings, utterances } from '../schema';
 import { getPlaybook } from './playbooks';
 
 /**
- * Replay sessions (rows in `calls` with mode = 'replay'). OWNERSHIP RULE: every
+ * Sessions: rows in `calls`, either a replay (mode = 'replay') or a local live
+ * microphone session (mode = 'live', no recording; CUE_LIVE_MIC). Every function
+ * is scoped to ONE mode, 'replay' by default, so replay code never sees a live
+ * session and vice versa. OWNERSHIP RULE: every
  * function except endIdleSessions takes the caller's user id and filters by it;
  * another user's session is "not found".
  *
@@ -17,8 +20,10 @@ import { getPlaybook } from './playbooks';
 
 const isUuid = (v: string) => z.uuid().safeParse(v).success;
 
-const ownedSession = (userId: string, callId: string) =>
-  and(eq(calls.id, callId), eq(calls.userId, userId), eq(calls.mode, 'replay'));
+export type SessionMode = 'replay' | 'live';
+
+const ownedSession = (userId: string, callId: string, mode: SessionMode) =>
+  and(eq(calls.id, callId), eq(calls.userId, userId), eq(calls.mode, mode));
 
 /**
  * Start a replay of a recording, optionally with one of the user's playbooks.
@@ -55,9 +60,36 @@ export async function createReplaySession(
   return row;
 }
 
-export async function getSession(db: Db, userId: string, callId: string): Promise<Call | null> {
+/**
+ * Start a live microphone session (no recording), optionally with one of the
+ * user's playbooks. Returns null if the playbook isn't theirs.
+ */
+export async function createLiveSession(
+  db: Db,
+  userId: string,
+  playbookId: string | null = null,
+  title = 'Live microphone',
+): Promise<Call | null> {
+  if (playbookId !== null && !(await getPlaybook(db, userId, playbookId))) return null;
+  const [row] = await db
+    .insert(calls)
+    .values({ userId, mode: 'live', recordingId: null, playbookId, title, startedAt: sql`now()` })
+    .returning();
+  if (!row) throw new Error('session insert returned nothing');
+  return row;
+}
+
+export async function getSession(
+  db: Db,
+  userId: string,
+  callId: string,
+  mode: SessionMode = 'replay',
+): Promise<Call | null> {
   if (!isUuid(callId)) return null;
-  const [row] = await db.select().from(calls).where(ownedSession(userId, callId));
+  const [row] = await db
+    .select()
+    .from(calls)
+    .where(ownedSession(userId, callId, mode));
   return row ?? null;
 }
 
@@ -83,6 +115,7 @@ export async function appendSessionUtterance(
   userId: string,
   callId: string,
   u: SessionUtteranceInput,
+  mode: SessionMode = 'replay',
 ): Promise<SessionUtterance | null> {
   if (!isUuid(callId)) return null;
   const rows = await db.execute<{ id: string }>(sql`
@@ -90,7 +123,7 @@ export async function appendSessionUtterance(
     select ${calls.id}, ${u.speaker}::speaker, ${u.text}, ${u.startedMs}, ${u.endedMs}, true, ${u.confidence}
     from ${calls}
     where ${calls.id} = ${callId} and ${calls.userId} = ${userId}
-      and ${calls.mode} = 'replay' and ${calls.status} = 'live'
+      and ${calls.mode} = ${mode}::call_mode and ${calls.status} = 'live'
     returning id`);
   const id = rows[0]?.id;
   return id ? { id, ...u } : null;
@@ -101,6 +134,7 @@ export async function listSessionUtterances(
   db: Db,
   userId: string,
   callId: string,
+  mode: SessionMode = 'replay',
 ): Promise<SessionUtterance[]> {
   if (!isUuid(callId)) return [];
   return db
@@ -114,7 +148,7 @@ export async function listSessionUtterances(
     })
     .from(utterances)
     .innerJoin(calls, eq(calls.id, utterances.callId))
-    .where(ownedSession(userId, callId))
+    .where(ownedSession(userId, callId, mode))
     .orderBy(asc(utterances.startedMs), asc(utterances.createdAt));
 }
 
@@ -124,12 +158,13 @@ export async function updateSessionPosition(
   userId: string,
   callId: string,
   positionMs: number,
+  mode: SessionMode = 'replay',
 ): Promise<boolean> {
   if (!isUuid(callId)) return false;
   const rows = await db
     .update(calls)
     .set({ positionMs: Math.max(0, Math.round(positionMs)), lastActivityAt: sql`now()` })
-    .where(and(ownedSession(userId, callId), eq(calls.status, 'live')))
+    .where(and(ownedSession(userId, callId, mode), eq(calls.status, 'live')))
     .returning({ id: calls.id });
   return rows.length === 1;
 }
@@ -141,6 +176,7 @@ export async function endSession(
   callId: string,
   status: 'ended' | 'failed',
   positionMs?: number,
+  mode: SessionMode = 'replay',
 ): Promise<boolean> {
   if (!isUuid(callId)) return false;
   const rows = await db
@@ -151,7 +187,7 @@ export async function endSession(
       lastActivityAt: sql`now()`,
       ...(positionMs === undefined ? {} : { positionMs: Math.max(0, Math.round(positionMs)) }),
     })
-    .where(and(ownedSession(userId, callId), eq(calls.status, 'live')))
+    .where(and(ownedSession(userId, callId, mode), eq(calls.status, 'live')))
     .returning({ id: calls.id });
   return rows.length === 1;
 }

@@ -44,6 +44,7 @@ export {
 } from './repositories/recordings';
 export {
   appendSessionUtterance,
+  createLiveSession,
   createReplaySession,
   endIdleSessions,
   endSession,
@@ -51,6 +52,7 @@ export {
   listSessionUtterances,
   updateSessionPosition,
   type SessionUtterance,
+  type SessionMode,
   type SessionUtteranceInput,
 } from './repositories/sessions';
 export type { Call, Dataset, Recording } from './schema';

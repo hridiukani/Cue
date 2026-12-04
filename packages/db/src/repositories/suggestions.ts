@@ -18,6 +18,9 @@ import { calls, type Suggestion, suggestionFeedback, suggestions } from '../sche
 
 const isUuid = (v: string) => z.uuid().safeParse(v).success;
 
+/** SQL condition: the suggestion belongs to a replay (not a local live-mic session). */
+const fromReplay = sql`exists (select 1 from ${calls} where ${calls.id} = ${suggestions.callId} and ${calls.mode} = 'replay')`;
+
 /** SQL condition: the suggestion's session is owned by `userId`. */
 const ownedBy = (userId: string) =>
   sql`exists (select 1 from ${calls} where ${calls.id} = ${suggestions.callId} and ${calls.userId} = ${userId})`;
@@ -216,6 +219,8 @@ export const LATENCY_MAX_ROWS = 2000;
  * The latency timestamps of this user's suggestions, newest first, for the
  * /latency page. Seeded demo rows (model 'seed-fixture') have made-up
  * timestamps, so they are always left out (CLAUDE.md: never report them).
+ * Live microphone sessions (local only, CUE_LIVE_MIC) are left out too: their
+ * latency includes speech-to-text and is reported separately (docs/live-mic.md).
  */
 export async function listSuggestionTimings(
   db: Db,
@@ -236,7 +241,7 @@ export async function listSuggestionTimings(
       clientRenderedAt: suggestions.clientRenderedAt,
     })
     .from(suggestions)
-    .where(and(ownedBy(userId), notInArray(suggestions.model, [DEMO_SEED_MODEL])))
+    .where(and(ownedBy(userId), fromReplay, notInArray(suggestions.model, [DEMO_SEED_MODEL])))
     .orderBy(desc(suggestions.createdAt))
     .limit(Math.min(opts.limit ?? LATENCY_MAX_ROWS, LATENCY_MAX_ROWS));
 }

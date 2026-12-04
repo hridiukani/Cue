@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { createPlaybook } from '../src/repositories/playbooks';
 import {
   appendSessionUtterance,
+  createLiveSession,
   createReplaySession,
   endSession,
 } from '../src/repositories/sessions';
@@ -166,6 +167,36 @@ describe('createReplaySession with a playbook', () => {
 });
 
 describe('listSuggestionTimings (the /latency page)', () => {
+  it('leaves out suggestions from live microphone sessions', async () => {
+    const alice = (await makeUser(db)).id;
+    const live = await createLiveSession(db, alice);
+    if (!live) throw new Error('no live session');
+    const u = await appendSessionUtterance(
+      db,
+      alice,
+      live.id,
+      {
+        speaker: 'prospect',
+        text: 'How much is it?',
+        startedMs: 0,
+        endedMs: 900,
+        confidence: null,
+      },
+      'live',
+    );
+    if (!u) throw new Error('no utterance');
+    await createSuggestion(db, alice, {
+      id: randomUUID(),
+      callId: live.id,
+      utteranceId: u.id,
+      model: 'openai/gpt-oss-20b',
+      promptVersion: 'suggest-v2',
+      utteranceEndAt: t(0),
+      requestSentAt: t(10),
+    });
+    expect(await listSuggestionTimings(db, alice)).toEqual([]);
+  });
+
   it("returns only the caller's own suggestions, newest first, never seed-fixture rows", async () => {
     const alice = (await makeUser(db)).id;
     const bob = (await makeUser(db)).id;

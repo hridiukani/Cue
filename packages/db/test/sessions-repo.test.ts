@@ -3,6 +3,7 @@ import { eq, sql } from 'drizzle-orm';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   appendSessionUtterance,
+  createLiveSession,
   createReplaySession,
   endIdleSessions,
   endSession,
@@ -100,6 +101,66 @@ describe('replay sessions', () => {
     const after = await getSession(db, alice, s.id);
     expect(after?.positionMs).toBe(4201);
     expect(Date.now() - (after?.lastActivityAt.getTime() ?? 0)).toBeLessThan(60_000);
+  });
+});
+
+describe('live microphone sessions', () => {
+  let alice: string;
+  let bob: string;
+
+  beforeEach(async () => {
+    alice = (await makeUser(db)).id;
+    bob = (await makeUser(db)).id;
+  });
+
+  it('creates a live session with no recording', async () => {
+    const s = await createLiveSession(db, alice);
+    expect(s).toMatchObject({
+      userId: alice,
+      mode: 'live',
+      recordingId: null,
+      status: 'live',
+      title: 'Live microphone',
+      positionMs: 0,
+    });
+  });
+
+  it("refuses someone else's playbook", async () => {
+    expect(await createLiveSession(db, alice, randomUUID())).toBeNull();
+  });
+
+  it('appends, lists, moves and ends only in live mode', async () => {
+    const s = await createLiveSession(db, alice);
+    if (!s) throw new Error('no session');
+    expect(await appendSessionUtterance(db, alice, s.id, line('hi', 0), 'live')).not.toBeNull();
+    expect((await listSessionUtterances(db, alice, s.id, 'live')).map((u) => u.text)).toEqual([
+      'hi',
+    ]);
+    expect(await updateSessionPosition(db, alice, s.id, 900, 'live')).toBe(true);
+    expect(await getSession(db, alice, s.id, 'live')).toMatchObject({ positionMs: 900 });
+    expect(await endSession(db, alice, s.id, 'ended', 900, 'live')).toBe(true);
+  });
+
+  it('is invisible to the replay functions (the default mode), and a replay to live ones', async () => {
+    const live = await createLiveSession(db, alice);
+    const recordingId = (await makeRecording(db, 1)).recordingId;
+    const replay = await createReplaySession(db, alice, recordingId);
+    if (!live || !replay) throw new Error('no session');
+    expect(await getSession(db, alice, live.id)).toBeNull();
+    expect(await appendSessionUtterance(db, alice, live.id, line('x', 0))).toBeNull();
+    expect(await listSessionUtterances(db, alice, live.id)).toEqual([]);
+    expect(await updateSessionPosition(db, alice, live.id, 5)).toBe(false);
+    expect(await endSession(db, alice, live.id, 'ended')).toBe(false);
+    expect(await getSession(db, alice, replay.id, 'live')).toBeNull();
+    expect(await appendSessionUtterance(db, alice, replay.id, line('x', 0), 'live')).toBeNull();
+  });
+
+  it("is not Bob's", async () => {
+    const s = await createLiveSession(db, alice);
+    if (!s) throw new Error('no session');
+    expect(await getSession(db, bob, s.id, 'live')).toBeNull();
+    expect(await appendSessionUtterance(db, bob, s.id, line('x', 0), 'live')).toBeNull();
+    expect(await endSession(db, bob, s.id, 'ended', 0, 'live')).toBe(false);
   });
 });
 
