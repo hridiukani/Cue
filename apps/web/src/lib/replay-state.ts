@@ -313,6 +313,11 @@ function onServerMessage(state: ReplayState, m: ServerMessage): ReplayState {
     case 'pong':
       return state;
 
+    // Live microphone mode only (never sent to a replay); the replay page ignores them.
+    case 'liveSession':
+    case 'speaker':
+      return state;
+
     case 'suggestionStarted': {
       // The previous one (if any) moves to the history.
       const past = state.suggestion

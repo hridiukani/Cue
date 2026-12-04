@@ -211,6 +211,10 @@ export function handleConnection(socket: SocketLike, deps: ConnectionDeps): void
       else fail('not_found', 'Suggestion not found.');
       return;
     }
+    if (msg.type === 'startLive' || msg.type === 'setSpeaker') {
+      fail('invalid_state', 'Live microphone mode is off on this server.');
+      return;
+    }
     const current = session;
     if (!current) {
       fail('invalid_state', 'No replay is running.');

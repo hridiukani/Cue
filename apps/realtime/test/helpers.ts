@@ -82,6 +82,11 @@ export class Client {
     this.ws.send(JSON.stringify(msg));
   }
 
+  /** A binary frame (live microphone audio). */
+  sendBinary(data: Buffer): void {
+    this.ws.send(data);
+  }
+
   close(): void {
     this.ws.close();
   }

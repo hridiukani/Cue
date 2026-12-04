@@ -7,6 +7,12 @@ import { z } from 'zod';
  * Connection flow: client sends `hello` (with a ticket) → server `ready` →
  * client `start` (new replay) or `resume` (after a reconnect) → server
  * `session` (+ `snapshot` on resume) → stream of `state` / `interim` / `final`.
+ *
+ * Live microphone mode (local only, behind CUE_LIVE_MIC, refused in production):
+ * client `startLive` → server `liveSession`, then the client sends the mic as
+ * BINARY frames (LIVE_AUDIO: 16 kHz mono PCM16 little-endian, 20 ms each) and
+ * `setSpeaker` when the person switches between playing the rep and the prospect.
+ * Binary frames are refused everywhere else (as before this mode existed).
  */
 
 export const PROTOCOL_VERSION = 1;
@@ -17,6 +23,16 @@ export type Speaker = z.infer<typeof SpeakerSchema>;
 
 export const SpeedSchema = z.enum(['1x', '2x', 'instant']);
 export type Speed = z.infer<typeof SpeedSchema>;
+
+/** Live microphone audio: what each binary client frame carries. */
+export const LIVE_AUDIO = {
+  sampleRate: 16000,
+  encoding: 'pcm_s16le',
+  channels: 1,
+  frameMs: 20,
+  /** A frame larger than this closes the socket (a 20 ms frame is 640 bytes). */
+  maxFrameBytes: 4096,
+} as const;
 
 const ms = z.number().int().nonnegative();
 const id = z.uuid();
@@ -63,6 +79,10 @@ const Start = z
     playbookId: id.optional(),
   })
   .strict();
+/** Start a live microphone session (only when the server has CUE_LIVE_MIC on). */
+const StartLive = z.object({ type: z.literal('startLive'), playbookId: id.optional() }).strict();
+/** Live mode: who the person is speaking as from now on (one mic, two roles). */
+const SetSpeaker = z.object({ type: z.literal('setSpeaker'), speaker: SpeakerSchema }).strict();
 const Resume = z.object({ type: z.literal('resume'), sessionId: id }).strict();
 const Play = z.object({ type: z.literal('play') }).strict();
 const Pause = z.object({ type: z.literal('pause') }).strict();
@@ -88,6 +108,8 @@ const Feedback = z
 export const ClientMessageSchema = z.discriminatedUnion('type', [
   Hello,
   Start,
+  StartLive,
+  SetSpeaker,
   Resume,
   Play,
   Pause,
@@ -121,6 +143,8 @@ export const StatusCodeSchema = z.enum([
   'persist_failed',
   'session_resumed',
   'source_error',
+  'audio_backlog', // live: audio is queuing on the way to the speech-to-text service
+  'suggestion_cap', // live: the per-session suggestion limit was reached
 ]);
 export const ErrorCodeSchema = z.enum([
   'bad_request',
@@ -156,6 +180,30 @@ const Session = z
       .strict(),
     ...envelope,
   })
+  .strict();
+/** A live microphone session started or resumed (instead of `session`, which needs a recording). */
+const LiveSession = z
+  .object({
+    type: z.literal('liveSession'),
+    sessionId: id,
+    title: z.string(),
+    speaker: SpeakerSchema,
+    /** Where the mic audio goes, shown to the person (e.g. "Deepgram nova-3"). */
+    sttProvider: z.string(),
+    capabilities: z.object({ seek: z.boolean(), speeds: z.array(SpeedSchema) }).strict(),
+    suggestions: z
+      .object({
+        available: z.boolean(),
+        model: z.string().nullable(),
+        playbook: z.string().nullable(),
+      })
+      .strict(),
+    ...envelope,
+  })
+  .strict();
+/** Live mode: the server confirms the role (after `setSpeaker`, or on resume). */
+const SpeakerChanged = z
+  .object({ type: z.literal('speaker'), speaker: SpeakerSchema, ...envelope })
   .strict();
 const Snapshot = z
   .object({ type: z.literal('snapshot'), utterances: z.array(FinalUtteranceSchema), ...envelope })
@@ -235,6 +283,8 @@ const FeedbackSaved = z
 export const ServerMessageSchema = z.discriminatedUnion('type', [
   Ready,
   Session,
+  LiveSession,
+  SpeakerChanged,
   Snapshot,
   State,
   Interim,
@@ -266,6 +316,8 @@ export const CLOSE_CODE = {
   helloTimeout: 4408,
   messageTooLarge: 4413,
   clientTooSlow: 4429,
+  /** Live mode: the client sent audio faster than real time allows. */
+  audioTooFast: 4430,
 } as const;
 
 export type ParseResult<T> = { ok: true; message: T } | { ok: false; error: string };

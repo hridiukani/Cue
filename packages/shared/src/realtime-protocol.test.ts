@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
+  LIVE_AUDIO,
   MAX_CLIENT_MESSAGE_BYTES,
   parseClientMessage,
   parseServerMessage,
@@ -109,5 +110,62 @@ describe('parseServerMessage', () => {
 
   it('requires the envelope on every server message', () => {
     expect(parseServerMessage(json({ type: 'pong' })).ok).toBe(false);
+  });
+});
+
+describe('live microphone messages', () => {
+  const env = { seq: 1, serverTs: 1_790_000_000_000 };
+
+  it('accepts startLive and setSpeaker from the client', () => {
+    for (const m of [
+      { type: 'startLive' },
+      { type: 'startLive', playbookId: randomUUID() },
+      { type: 'setSpeaker', speaker: 'prospect' },
+      { type: 'setSpeaker', speaker: 'rep' },
+    ]) {
+      expect(parseClientMessage(json(m))).toEqual({ ok: true, message: m });
+    }
+  });
+
+  it.each([
+    ['unknown speaker', { type: 'setSpeaker', speaker: 'coach' }],
+    ['a recording on startLive', { type: 'startLive', recordingId: randomUUID() }],
+    ['a client-chosen session id', { type: 'startLive', sessionId: randomUUID() }],
+  ])('rejects %s', (_label, msg) => {
+    expect(parseClientMessage(json(msg)).ok).toBe(false);
+  });
+
+  it('accepts liveSession and speaker from the server', () => {
+    const live = {
+      type: 'liveSession',
+      sessionId: randomUUID(),
+      title: 'Live mic',
+      speaker: 'rep',
+      sttProvider: 'deepgram nova-3 (cloud)',
+      capabilities: { seek: false, speeds: ['1x'] },
+      suggestions: { available: true, model: 'openai/gpt-oss-20b', playbook: null },
+      ...env,
+    };
+    expect(parseServerMessage(json(live)).ok).toBe(true);
+    expect(parseServerMessage(json({ type: 'speaker', speaker: 'prospect', ...env })).ok).toBe(
+      true,
+    );
+    for (const code of ['audio_backlog', 'suggestion_cap']) {
+      const status = {
+        type: 'status',
+        level: 'warning',
+        code,
+        message: 'x',
+        retryable: false,
+        ...env,
+      };
+      expect(parseServerMessage(json(status)).ok).toBe(true);
+    }
+  });
+
+  it('describes 20 ms frames of 16 kHz PCM16 under the frame cap', () => {
+    const frameBytes = (LIVE_AUDIO.sampleRate * LIVE_AUDIO.frameMs * 2) / 1000;
+    expect(frameBytes).toBe(640);
+    expect(frameBytes).toBeLessThan(LIVE_AUDIO.maxFrameBytes);
   });
 });

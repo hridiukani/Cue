@@ -243,6 +243,42 @@ describe('WebSocket auth and validation', () => {
     }
   });
 
+  describe('with live microphone mode off (the default)', () => {
+    it('answers startLive and setSpeaker with invalid_state and keeps the connection', async () => {
+      const { server, url } = await startServer(db);
+      try {
+        const c = await new Client(url).hello(await makeUser(db));
+        c.send({ type: 'startLive' });
+        c.send({ type: 'setSpeaker', speaker: 'prospect' });
+        await c.waitFor(() => c.of('error').length === 2, 'two errors');
+        expect(c.of('error').map((e) => e.code)).toEqual(['invalid_state', 'invalid_state']);
+        expect(c.of('liveSession')).toEqual([]);
+        // Still usable for a replay.
+        c.send({ type: 'start', recordingId, speed: 'instant' });
+        await c.waitFor(() => c.of('session').length === 1, 'session');
+        c.close();
+      } finally {
+        await server.app.close();
+      }
+    });
+
+    it('closes with 4401 on a binary frame, before and after hello, as before', async () => {
+      const { server, url } = await startServer(db);
+      try {
+        const early = new Client(url);
+        await early.opened;
+        early.sendBinary(Buffer.alloc(640));
+        expect(await early.closed).toBe(4401);
+
+        const late = await new Client(url).hello(await makeUser(db));
+        late.sendBinary(Buffer.alloc(640));
+        expect(await late.closed).toBe(4401);
+      } finally {
+        await server.app.close();
+      }
+    });
+  });
+
   it("treats another user's session as not found (4404) and writes nothing to it", async () => {
     const { server, url } = await startServer(db);
     try {

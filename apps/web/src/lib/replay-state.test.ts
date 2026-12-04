@@ -154,6 +154,28 @@ describe('replayReducer', () => {
   });
 });
 
+describe('live-only messages on the replay page', () => {
+  it('leaves the replay state untouched', () => {
+    const before = run([server({ type: 'ready', v: 1 }), session(), final('a', 'u-0', 0)]);
+    const after = run(
+      [
+        server({
+          type: 'liveSession',
+          sessionId: randomUUID(),
+          title: 'Live mic',
+          speaker: 'prospect',
+          sttProvider: 'deepgram nova-3 (cloud)',
+          capabilities: { seek: false, speeds: ['1x'] },
+          suggestions: { available: true, model: 'm', playbook: null },
+        }),
+        server({ type: 'speaker', speaker: 'prospect' }),
+      ],
+      before,
+    );
+    expect(after).toBe(before);
+  });
+});
+
 describe('reconnect policy', () => {
   it('backs off 0.5 s, 1 s, 2 s … capped at 10 s, with 50–100 % jitter', () => {
     const max = () => 1; // no jitter reduction
