@@ -13,6 +13,14 @@ export const LIVE_RETRY_WINDOW_MS = 30_000;
 export const LIVE_BACKLOG_WARN_BYTES = LIVE_AUDIO.sampleRate * 2 * 2;
 /** Arrival times kept for mapping speech end to the server clock (audio is never kept). */
 const ARRIVALS_KEEP_MS = 120_000;
+/**
+ * Speech onset, for diagnostics only: a frame louder than ONSET_DB after at
+ * least ONSET_SILENCE_MS of frames quieter than SILENCE_DB. Computed per frame
+ * and thrown away; it estimates when the person actually started speaking.
+ */
+export const ONSET_DB = -40;
+export const SILENCE_DB = -45;
+export const ONSET_SILENCE_MS = 300;
 
 /**
  * Timing for one live final. Numbers and labels only: never audio, never text
@@ -36,6 +44,22 @@ export interface LiveFinalMeasurement {
   endpointingMs: number | null;
   /** Bytes queued on the way to the provider when the final arrived. */
   providerBacklogBytes: number | null;
+  /**
+   * Diagnostics for the smoke test (numbers only):
+   * - firstInterimAt: when this turn's first interim arrived (the rep-cancel
+   *   timer counts from about then);
+   * - onsetAt: when the audio of the loudness onset before it arrived (an
+   *   estimate of when speech really started); interimLagMs = firstInterimAt - onsetAt;
+   * - providerStartAt: when the audio at the provider's own word start arrived;
+   * - switchToFinalMs: for the first final after a speaker switch made mid-turn,
+   *   the time from the switch to this final (with via 'finalize' if the
+   *   provider answered the flush).
+   */
+  firstInterimAt: number | null;
+  onsetAt: number | null;
+  interimLagMs: number | null;
+  providerStartAt: number | null;
+  switchToFinalMs: number | null;
 }
 
 export interface LiveSourceOptions {
@@ -59,6 +83,8 @@ interface StreamCtx {
   turnKey: string | null;
   turnSpeaker: Speaker | null;
   turnStartMs: number | null;
+  turnFirstInterimAt: number | null;
+  turnOnsetAt: number | null;
 }
 
 interface Arrival {
@@ -106,6 +132,10 @@ export class LiveSource implements CallSource {
   private backlogged = false;
   private droppedBytes = 0;
   private speakerNow: Speaker;
+  private quietMs = ONSET_SILENCE_MS;
+  private lastOnsetAt: number | null = null;
+  /** Server time of a speaker switch made while a turn was in progress, until its final. */
+  private switchedMidTurnAt: number | null = null;
 
   constructor(private readonly opts: LiveSourceOptions) {
     this.position = opts.startPositionMs ?? 0;
@@ -168,6 +198,7 @@ export class LiveSource implements CallSource {
     if (speaker === this.speakerNow) return false;
     this.switches.push({ atMs: this.position, speaker });
     this.speakerNow = speaker;
+    if (this.current?.turnKey) this.switchedMidTurnAt = this.opts.clock.now();
     this.current?.stream?.flush?.();
     return true;
   }
@@ -188,6 +219,7 @@ export class LiveSource implements CallSource {
     ) {
       this.arrivals.shift();
     }
+    this.trackOnset(pcm, ms, now);
     if (stream.pushPcm16) stream.pushPcm16(pcm);
     else stream.push(pcm16ToFloat(pcm));
     this.position += ms;
@@ -226,6 +258,8 @@ export class LiveSource implements CallSource {
       turnKey: null,
       turnSpeaker: null,
       turnStartMs: null,
+      turnFirstInterimAt: null,
+      turnOnsetAt: null,
     };
     this.current = ctx;
     this.opts.provider
@@ -291,6 +325,8 @@ export class LiveSource implements CallSource {
         ctx.turnKey = `${this.keyPrefix}-${String(this.turnCounter++)}`;
         ctx.turnSpeaker = this.speakerNow;
         ctx.turnStartMs = this.position;
+        ctx.turnFirstInterimAt = this.opts.clock.now();
+        ctx.turnOnsetAt = this.lastOnsetAt;
       }
       this.emit({
         type: 'interim',
@@ -319,12 +355,18 @@ export class LiveSource implements CallSource {
       r.startMs !== undefined
         ? this.speakerAt(startMs)
         : (ctx.turnSpeaker ?? this.speakerAt(startMs));
+    const firstInterimAt = ctx.turnFirstInterimAt;
+    const onsetAt = ctx.turnOnsetAt;
     ctx.turnKey = null;
     ctx.turnSpeaker = null;
     ctx.turnStartMs = null;
+    ctx.turnFirstInterimAt = null;
+    ctx.turnOnsetAt = null;
 
     const finalAt = this.opts.clock.now();
     const speechEndedAt = r.speechEndMs !== undefined ? this.arrivedAt(endMs) : null;
+    const switchedAt = this.switchedMidTurnAt;
+    this.switchedMidTurnAt = null;
     const m: LiveFinalMeasurement = {
       key,
       speaker,
@@ -335,6 +377,11 @@ export class LiveSource implements CallSource {
       finalAt,
       endpointingMs: speechEndedAt === null ? null : finalAt - speechEndedAt,
       providerBacklogBytes: ctx.stream?.bufferedBytes?.() ?? null,
+      firstInterimAt,
+      onsetAt,
+      interimLagMs: firstInterimAt !== null && onsetAt !== null ? firstInterimAt - onsetAt : null,
+      providerStartAt: r.startMs !== undefined ? this.arrivedAt(startMs + 1) : null,
+      switchToFinalMs: switchedAt === null ? null : finalAt - switchedAt,
     };
     this.measurements.set(key, m);
     this.opts.onMeasurement?.(m);
@@ -362,6 +409,22 @@ export class LiveSource implements CallSource {
       message: `Lost the speech-to-text connection (${err.message}). Press Resume to try again.`,
       retryable: true,
     });
+  }
+
+  /** Loudness onset per frame (diagnostics; the samples are not kept). */
+  private trackOnset(pcm: Uint8Array, ms: number, arrivedAt: number): void {
+    const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    const n = Math.floor(pcm.byteLength / 2);
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      const v = view.getInt16(i * 2, true) / 32768;
+      sum += v * v;
+    }
+    const db = n > 0 && sum > 0 ? 10 * Math.log10(sum / n) : -100;
+    if (db > ONSET_DB && this.quietMs >= ONSET_SILENCE_MS) {
+      this.lastOnsetAt = Math.round(arrivedAt - ms); // the frame's start
+    }
+    this.quietMs = db < SILENCE_DB ? this.quietMs + ms : 0;
   }
 
   private clearRetry(): void {

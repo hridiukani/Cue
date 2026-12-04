@@ -11,6 +11,13 @@ import type { SttProvider, SttResult } from './stt/provider';
 
 const T0 = 1_000_000;
 const FRAME = 640; // 20 ms of 16 kHz PCM16
+/** A frame at about -6 dBFS (square wave of +-0.5). */
+const LOUD = (() => {
+  const b = new Uint8Array(FRAME);
+  const v = new DataView(b.buffer);
+  for (let i = 0; i < FRAME / 2; i++) v.setInt16(i * 2, i % 2 ? 16384 : -16384, true);
+  return b;
+})();
 
 /** A provider whose streams record what they get; the test drives results and errors. */
 function fakeProvider(opts: { failOpen?: boolean } = {}) {
@@ -75,11 +82,11 @@ async function setup(opts: { startPositionMs?: number; failOpen?: boolean } = {}
   source.start(opts.startPositionMs ?? 0, '1x');
   await Promise.resolve(); // let the stream open
   await Promise.resolve();
-  /** Send `n` 20 ms frames, one every 20 ms of clock time. */
-  const talk = (n: number) => {
+  /** Send `n` 20 ms frames, one every 20 ms of clock time (silent, or a loud tone). */
+  const talk = (n: number, loud = false) => {
     for (let i = 0; i < n; i++) {
       clock.advance(20);
-      source.pushAudio(new Uint8Array(FRAME));
+      source.pushAudio(loud ? LOUD : new Uint8Array(FRAME));
     }
   };
   const finals = () => events.filter((e) => e.type === 'final');
@@ -149,6 +156,11 @@ describe('LiveSource', () => {
         finalAt: clock.now(),
         endpointingMs: clock.now() - (T0 + 1810),
         providerBacklogBytes: 0,
+        firstInterimAt: T0 + 2000,
+        onsetAt: null, // silence: no loudness onset
+        interimLagMs: null,
+        providerStartAt: T0 + 401,
+        switchToFinalMs: null,
       },
     ]);
     expect(source.takeMeasurement(final.key)).toEqual(measurements[0]);
@@ -287,6 +299,57 @@ describe('LiveSource', () => {
     expect(streams[0]?.closed).toBe(true);
     talk(5);
     expect(streams[0]?.bytes).toBe(5 * FRAME);
+  });
+
+  it('measures how long after the real speech onset the first interim arrives', async () => {
+    const { streams, talk, measurements } = await setup();
+    talk(25); // 500 ms of silence
+    talk(10, true); // speech starts at frame 25: [500, 520) arrived at T0 + 520, so onset = T0 + 500
+    talk(10, true);
+    streams[0]?.emit({ kind: 'interim', text: 'so' }); // at T0 + 900
+    talk(15);
+    streams[0]?.emit({ kind: 'final', text: 'so yes', startMs: 520, speechEndMs: 900 });
+    expect(measurements[0]).toMatchObject({
+      onsetAt: T0 + 500,
+      firstInterimAt: T0 + 900,
+      interimLagMs: 400,
+      providerStartAt: T0 + 521,
+    });
+  });
+
+  it('does not count a pause inside speech shorter than 300 ms as a new onset', async () => {
+    const { streams, talk, measurements } = await setup();
+    talk(20);
+    talk(5, true); // onset at T0 + 400
+    talk(10); // 200 ms dip
+    talk(5, true);
+    streams[0]?.emit({ kind: 'interim', text: 'hm' });
+    streams[0]?.emit({ kind: 'final', text: 'hm ok' });
+    expect(measurements[0]?.onsetAt).toBe(T0 + 400);
+  });
+
+  it('times a mid-turn speaker switch until its final, and ignores switches between turns', async () => {
+    const { source, streams, talk, measurements, clock } = await setup();
+    talk(10);
+    source.setSpeaker('prospect'); // no turn in progress: not timed
+    streams[0]?.emit({ kind: 'interim', text: 'what' });
+    talk(5);
+    const switchedAt = clock.now();
+    source.setSpeaker('rep'); // mid-turn
+    clock.advance(180);
+    streams[0]?.emit({
+      kind: 'final',
+      text: 'what is it',
+      via: 'finalize',
+      startMs: 0,
+      speechEndMs: 250,
+    });
+    talk(5);
+    streams[0]?.emit({ kind: 'final', text: 'it is a tool', startMs: 400, speechEndMs: 600 });
+    expect(measurements.map((m) => [m.via, m.switchToFinalMs])).toEqual([
+      ['finalize', clock.now() - 100 - switchedAt],
+      [null, null],
+    ]);
   });
 
   it('keeps no audio: measurements are numbers and labels only', async () => {
