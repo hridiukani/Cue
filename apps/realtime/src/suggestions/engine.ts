@@ -132,6 +132,13 @@ export class SuggestionEngine {
       cancelOnRepSpeech?: boolean;
       /** Which prospect lines trigger. Defaults: skip <= 3 words without "?"; 3 in a row trigger. */
       prospectTrigger?: ProspectTriggerThresholds;
+      /**
+       * At most this many model requests for the whole session (live microphone
+       * mode: protects the shared Groq daily limit). Unset = no limit (replay).
+       * Once reached, prospect lines get no suggestion and onLimitReached runs once.
+       */
+      maxRequests?: number;
+      onLimitReached?: () => void;
       log?: { warn(obj: object, msg: string): void };
     },
   ) {
@@ -139,6 +146,8 @@ export class SuggestionEngine {
   }
 
   private readonly trigger: ProspectTrigger;
+  private requests = 0;
+  private limitReported = false;
 
   get inFlight(): boolean {
     return this.current !== null;
@@ -163,6 +172,15 @@ export class SuggestionEngine {
       return;
     }
     if (this.deps.clock.now() < this.cooldownUntil) return; // rate limited: skip, don't queue
+    const max = this.deps.maxRequests;
+    if (max !== undefined && this.requests >= max) {
+      if (!this.limitReported) {
+        this.limitReported = true;
+        this.deps.onLimitReached?.();
+      }
+      return;
+    }
+    this.requests++;
     this.cancel('cancelled_newer');
     this.start(input);
   }

@@ -389,6 +389,56 @@ describe('SuggestionEngine', () => {
     });
   });
 
+  describe('per-session request limit (live microphone mode)', () => {
+    it('has no limit by default (replay)', async () => {
+      for (let i = 0; i < 20; i++) {
+        prospect();
+        await run(500);
+      }
+      expect(llm.requests).toHaveLength(20);
+    });
+
+    it('stops requesting after maxRequests and reports it once', async () => {
+      let reported = 0;
+      engine = new SuggestionEngine({
+        llm,
+        clock,
+        store,
+        send: (b) => sent.push(b),
+        config: { ...DEFAULT_SUGGESTION_CONFIG, model: 'test-model' },
+        playbook: null,
+        maxRequests: 2,
+        onLimitReached: () => {
+          reported++;
+        },
+      });
+      for (let i = 0; i < 4; i++) {
+        prospect();
+        await run(500);
+      }
+      expect(llm.requests).toHaveLength(2);
+      expect(reported).toBe(1);
+      expect(store.rows.size).toBe(2); // no rows for the lines over the limit
+    });
+
+    it('does not count skipped short replies against the limit', async () => {
+      engine = new SuggestionEngine({
+        llm,
+        clock,
+        store,
+        send: (b) => sent.push(b),
+        config: { ...DEFAULT_SUGGESTION_CONFIG, model: 'test-model' },
+        playbook: null,
+        maxRequests: 1,
+      });
+      prospectSays('yeah');
+      await flush();
+      prospect();
+      await run(500);
+      expect(llm.requests).toHaveLength(1);
+    });
+  });
+
   it('skips suggestions entirely at instant speed', async () => {
     prospect('instant');
     await flush();
