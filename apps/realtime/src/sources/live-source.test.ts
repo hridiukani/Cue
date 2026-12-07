@@ -6,6 +6,7 @@ import {
   LIVE_RETRY_AFTER_MS,
   LiveSource,
   type LiveFinalMeasurement,
+  liveTurnEnd,
 } from './live-source';
 import type { SttProvider, SttResult } from './stt/provider';
 
@@ -16,6 +17,13 @@ const LOUD = (() => {
   const b = new Uint8Array(FRAME);
   const v = new DataView(b.buffer);
   for (let i = 0; i < FRAME / 2; i++) v.setInt16(i * 2, i % 2 ? 16384 : -16384, true);
+  return b;
+})();
+/** Room noise at about -42 dBFS: above SILENCE_DB (-45), below ONSET_DB (-40). */
+const NOISE = (() => {
+  const b = new Uint8Array(FRAME);
+  const v = new DataView(b.buffer);
+  for (let i = 0; i < FRAME / 2; i++) v.setInt16(i * 2, i % 2 ? 260 : -260, true);
   return b;
 })();
 
@@ -89,8 +97,15 @@ async function setup(opts: { startPositionMs?: number; failOpen?: boolean } = {}
       source.pushAudio(loud ? LOUD : new Uint8Array(FRAME));
     }
   };
+  /** Send `n` frames of room noise (never quiet enough to re-arm on silence alone). */
+  const hum = (n: number) => {
+    for (let i = 0; i < n; i++) {
+      clock.advance(20);
+      source.pushAudio(NOISE);
+    }
+  };
   const finals = () => events.filter((e) => e.type === 'final');
-  return { clock, source, events, measurements, backlogs, talk, finals, ...fake };
+  return { clock, source, events, measurements, backlogs, talk, hum, finals, ...fake };
 }
 
 describe('LiveSource', () => {
@@ -157,9 +172,11 @@ describe('LiveSource', () => {
         endpointingMs: clock.now() - (T0 + 1810),
         providerBacklogBytes: 0,
         firstInterimAt: T0 + 2000,
-        onsetAt: null, // silence: no loudness onset
-        interimLagMs: null,
         providerStartAt: T0 + 401,
+        firstWordToInterimMs: 2000 - 401,
+        onsetAt: null, // silence: no loudness onset
+        onsetToInterimMs: null,
+        endedBy: 'endpointing',
         switchToFinalMs: null,
       },
     ]);
@@ -301,7 +318,7 @@ describe('LiveSource', () => {
     expect(streams[0]?.bytes).toBe(5 * FRAME);
   });
 
-  it('measures how long after the real speech onset the first interim arrives', async () => {
+  it("measures the first interim from the provider's first word (primary) and the loudness onset", async () => {
     const { streams, talk, measurements } = await setup();
     talk(25); // 500 ms of silence
     talk(10, true); // speech starts at frame 25: [500, 520) arrived at T0 + 520, so onset = T0 + 500
@@ -312,9 +329,73 @@ describe('LiveSource', () => {
     expect(measurements[0]).toMatchObject({
       onsetAt: T0 + 500,
       firstInterimAt: T0 + 900,
-      interimLagMs: 400,
       providerStartAt: T0 + 521,
+      firstWordToInterimMs: 379,
+      onsetToInterimMs: 400,
     });
+  });
+
+  it('re-arms the onset at every final, even when the room never goes below -45 dBFS', async () => {
+    const { streams, talk, hum, measurements } = await setup();
+    talk(25);
+    talk(10, true); // first turn: onset T0 + 500
+    streams[0]?.emit({ kind: 'interim', text: 'one' });
+    hum(10);
+    streams[0]?.emit({
+      kind: 'final',
+      text: 'one',
+      via: 'speech_final',
+      startMs: 500,
+      speechEndMs: 700,
+    });
+    hum(20); // 400 ms of room noise at -42 dBFS: silence alone would never re-arm
+    talk(10, true); // second turn starts at [1300, 1320), arrived at T0 + 1320
+    streams[0]?.emit({ kind: 'interim', text: 'two' });
+    streams[0]?.emit({
+      kind: 'final',
+      text: 'two',
+      via: 'speech_final',
+      startMs: 1300,
+      speechEndMs: 1500,
+    });
+    expect(measurements.map((m) => m.onsetAt)).toEqual([T0 + 500, T0 + 1300]);
+  });
+
+  it("starts the new role's onset at a mid-turn switch and keeps it through the Finalize answer", async () => {
+    const { source, streams, talk, measurements, clock } = await setup();
+    talk(10, true); // the rep talking
+    streams[0]?.emit({ kind: 'interim', text: 'how many' });
+    source.setSpeaker('prospect'); // still talking: [200, 220) is the prospect's first frame
+    const firstProspectFrame = clock.now();
+    talk(3, true);
+    streams[0]?.emit({
+      kind: 'final',
+      text: 'how many',
+      via: 'finalize',
+      startMs: 0,
+      speechEndMs: 190,
+    });
+    talk(10, true);
+    streams[0]?.emit({ kind: 'interim', text: 'about forty' });
+    streams[0]?.emit({
+      kind: 'final',
+      text: 'about forty',
+      via: 'speech_final',
+      startMs: 200,
+      speechEndMs: 400,
+    });
+    expect(measurements.map((m) => [m.speaker, m.endedBy, m.onsetAt])).toEqual([
+      ['rep', 'key_press', T0],
+      ['prospect', 'endpointing', firstProspectFrame],
+    ]);
+  });
+
+  it('buckets each final by what ended the turn', () => {
+    expect(liveTurnEnd('speech_final')).toBe('endpointing');
+    expect(liveTurnEnd('utterance_end')).toBe('endpointing');
+    expect(liveTurnEnd('finalize')).toBe('key_press');
+    expect(liveTurnEnd('flush')).toBe('other'); // the stream closed on pause
+    expect(liveTurnEnd(undefined)).toBe('other');
   });
 
   it('does not count a pause inside speech shorter than 300 ms as a new onset', async () => {

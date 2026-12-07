@@ -14,9 +14,12 @@ export const LIVE_BACKLOG_WARN_BYTES = LIVE_AUDIO.sampleRate * 2 * 2;
 /** Arrival times kept for mapping speech end to the server clock (audio is never kept). */
 const ARRIVALS_KEEP_MS = 120_000;
 /**
- * Speech onset, for diagnostics only: a frame louder than ONSET_DB after at
- * least ONSET_SILENCE_MS of frames quieter than SILENCE_DB. Computed per frame
- * and thrown away; it estimates when the person actually started speaking.
+ * Loudness onset, a secondary speech-start estimate for diagnostics only: the
+ * first frame louder than ONSET_DB after a turn boundary (a speaker switch or a
+ * final), or after at least ONSET_SILENCE_MS of frames quieter than SILENCE_DB.
+ * Computed per frame and thrown away. The primary speech start is the
+ * provider's first-word time (providerStartAt): in the smoke test the room never
+ * stayed below SILENCE_DB between close turns, so a silence-only rule went stale.
  */
 export const ONSET_DB = -40;
 export const SILENCE_DB = -45;
@@ -48,18 +51,33 @@ export interface LiveFinalMeasurement {
    * Diagnostics for the smoke test (numbers only):
    * - firstInterimAt: when this turn's first interim arrived (the rep-cancel
    *   timer counts from about then);
-   * - onsetAt: when the audio of the loudness onset before it arrived (an
-   *   estimate of when speech really started); interimLagMs = firstInterimAt - onsetAt;
-   * - providerStartAt: when the audio at the provider's own word start arrived;
+   * - providerStartAt: when the audio at the provider's first-word start
+   *   arrived. The PRIMARY speech start; firstWordToInterimMs = firstInterimAt - providerStartAt;
+   * - onsetAt: the loudness onset since the last turn boundary (secondary, see
+   *   ONSET_DB); onsetToInterimMs = firstInterimAt - onsetAt;
+   * - endedBy: 'endpointing' (speech_final / utterance_end), 'key_press' (the
+   *   provider's answer to the Finalize a speaker switch sends) or 'other'
+   *   (e.g. the stream closing on pause). Summaries report the first two separately;
    * - switchToFinalMs: for the first final after a speaker switch made mid-turn,
    *   the time from the switch to this final (with via 'finalize' if the
    *   provider answered the flush).
    */
   firstInterimAt: number | null;
-  onsetAt: number | null;
-  interimLagMs: number | null;
   providerStartAt: number | null;
+  firstWordToInterimMs: number | null;
+  onsetAt: number | null;
+  onsetToInterimMs: number | null;
+  endedBy: LiveTurnEnd;
   switchToFinalMs: number | null;
+}
+
+export type LiveTurnEnd = 'endpointing' | 'key_press' | 'other';
+
+/** Which bucket a final belongs to, from what the provider says ended it. */
+export function liveTurnEnd(via: string | null | undefined): LiveTurnEnd {
+  if (via === 'speech_final' || via === 'utterance_end') return 'endpointing';
+  if (via === 'finalize') return 'key_press'; // flush() is only called by setSpeaker
+  return 'other';
 }
 
 export interface LiveSourceOptions {
@@ -134,6 +152,8 @@ export class LiveSource implements CallSource {
   private speakerNow: Speaker;
   private quietMs = ONSET_SILENCE_MS;
   private lastOnsetAt: number | null = null;
+  /** Set at a turn boundary; stays set (whatever the noise floor) until a loud frame. */
+  private onsetArmed = true;
   /** Server time of a speaker switch made while a turn was in progress, until its final. */
   private switchedMidTurnAt: number | null = null;
 
@@ -199,6 +219,7 @@ export class LiveSource implements CallSource {
     this.switches.push({ atMs: this.position, speaker });
     this.speakerNow = speaker;
     if (this.current?.turnKey) this.switchedMidTurnAt = this.opts.clock.now();
+    this.resetOnset(); // a turn boundary: the next loud frame starts the new role's speech
     this.current?.stream?.flush?.();
     return true;
   }
@@ -367,6 +388,10 @@ export class LiveSource implements CallSource {
     const speechEndedAt = r.speechEndMs !== undefined ? this.arrivedAt(endMs) : null;
     const switchedAt = this.switchedMidTurnAt;
     this.switchedMidTurnAt = null;
+    // A turn boundary. After a mid-turn switch the switch already reset it, and
+    // the new role may already be speaking: resetting again would lose that onset.
+    if (switchedAt === null) this.resetOnset();
+    const providerStartAt = r.startMs !== undefined ? this.arrivedAt(startMs + 1) : null;
     const m: LiveFinalMeasurement = {
       key,
       speaker,
@@ -378,9 +403,15 @@ export class LiveSource implements CallSource {
       endpointingMs: speechEndedAt === null ? null : finalAt - speechEndedAt,
       providerBacklogBytes: ctx.stream?.bufferedBytes?.() ?? null,
       firstInterimAt,
+      providerStartAt,
+      firstWordToInterimMs:
+        firstInterimAt !== null && providerStartAt !== null
+          ? firstInterimAt - providerStartAt
+          : null,
       onsetAt,
-      interimLagMs: firstInterimAt !== null && onsetAt !== null ? firstInterimAt - onsetAt : null,
-      providerStartAt: r.startMs !== undefined ? this.arrivedAt(startMs + 1) : null,
+      onsetToInterimMs:
+        firstInterimAt !== null && onsetAt !== null ? firstInterimAt - onsetAt : null,
+      endedBy: liveTurnEnd(r.via),
       switchToFinalMs: switchedAt === null ? null : finalAt - switchedAt,
     };
     this.measurements.set(key, m);
@@ -411,6 +442,12 @@ export class LiveSource implements CallSource {
     });
   }
 
+  /** Forget the last onset and take the next loud frame as a new one. */
+  private resetOnset(): void {
+    this.lastOnsetAt = null;
+    this.onsetArmed = true;
+  }
+
   /** Loudness onset per frame (diagnostics; the samples are not kept). */
   private trackOnset(pcm: Uint8Array, ms: number, arrivedAt: number): void {
     const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
@@ -421,8 +458,9 @@ export class LiveSource implements CallSource {
       sum += v * v;
     }
     const db = n > 0 && sum > 0 ? 10 * Math.log10(sum / n) : -100;
-    if (db > ONSET_DB && this.quietMs >= ONSET_SILENCE_MS) {
+    if (db > ONSET_DB && (this.onsetArmed || this.quietMs >= ONSET_SILENCE_MS)) {
       this.lastOnsetAt = Math.round(arrivedAt - ms); // the frame's start
+      this.onsetArmed = false;
     }
     this.quietMs = db < SILENCE_DB ? this.quietMs + ms : 0;
   }
