@@ -8,7 +8,8 @@
     "start": "tsx src/index.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
-    "wake": "tsx scripts/wake.ts"
+    "wake": "tsx scripts/wake.ts",
+    "live:summary": "tsx scripts/live-summary.ts"
   },
   "dependencies": {
     "@cue/db": "workspace:*",
