@@ -31,7 +31,7 @@ and never deployed. Replay mode, `render.yaml` and Vercel are unchanged.
 | `CUE_LIVE_MIC`         | realtime **and** web | `off`   | `on` enables it. Both apps refuse to start with it on when `NODE_ENV=production`; the web app also refuses on Vercel. |
 | `DEEPGRAM_API_KEY`     | realtime             | unset   | Required when `CUE_LIVE_MIC=on`. Lives only in your local `.env`.                                                     |
 | `LIVE_MAX_SUGGESTIONS` | realtime             | `15`    | Groq requests per live session. Skipped turns don't count.                                                            |
-| `GROQ_API_KEY`         | realtime             | –       | Set it to an empty value to run with no suggestions and no Groq tokens.                                               |
+| `GROQ_API_KEY`         | realtime             | –       | Set it to an empty value (a single space in PowerShell) to run with no suggestions and no Groq tokens.                |
 
 With the flag off, `/live` returns 404, the nav link doesn't exist, and the
 realtime server answers binary frames exactly as before (close 4401).
@@ -44,6 +44,8 @@ endpointing, with `UtteranceEnd` as the fallback.
 Use Chrome or Edge (the page needs a 16 kHz `AudioContext` with
 `AudioWorklet`; Firefox refuses it and the page says so), on `localhost`.
 
+bash / Git Bash:
+
 ```sh
 docker compose up -d postgres
 # terminal 1 (empty GROQ_API_KEY = transcript only, no Groq tokens)
@@ -51,6 +53,20 @@ CUE_LIVE_MIC=on GROQ_API_KEY= pnpm --filter @cue/realtime dev
 # terminal 2
 CUE_LIVE_MIC=on pnpm --filter @cue/web dev
 ```
+
+PowerShell (`VAR=value cmd` doesn't work there):
+
+```powershell
+docker compose up -d postgres
+# terminal 1. Use a single space, not '': PowerShell deletes a variable set to '',
+# and then the real key is loaded from .env and Groq is ON.
+$env:CUE_LIVE_MIC='on'; $env:GROQ_API_KEY=' '; pnpm --filter @cue/realtime dev
+# terminal 2
+$env:CUE_LIVE_MIC='on'; pnpm --filter @cue/web dev
+```
+
+Either way, check that the realtime log says `GROQ_API_KEY is not set` before
+you speak. `$env:` settings last until that PowerShell window closes.
 
 Open <http://localhost:3000/live>, press **Start microphone** and allow the
 microphone. **R** sets the speaker to the rep and **P** to the prospect. A switch also
