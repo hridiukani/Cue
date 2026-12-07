@@ -93,19 +93,32 @@ and labels only, never audio or transcript text, and carries the label "live
 microphone, the developer's own voice (not synthetic speech, not a real
 call)".
 
-| Field                                       | Meaning                                                                                                                                                                                                                     |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `speechEndedAt`                             | Wall clock when the last word actually ended: arrival of the audio frame containing Deepgram's last-word end time, minus the rest of that frame.                                                                            |
-| `finalAt`, `endpointingMs`                  | When the final arrived, and `finalAt − speechEndedAt`.                                                                                                                                                                      |
-| `via`                                       | What ended the turn: `speech_final` (endpointing), `utterance_end` (fallback) or `finalize` (a speaker switch).                                                                                                             |
-| `onsetAt`, `firstInterimAt`, `interimLagMs` | Speech onset from the audio level (above −40 dBFS after ≥300 ms below −45 dBFS), the first interim of that turn, and the gap between them. The rep-cancel timer starts at the first interim, so this is how late it starts. |
-| `switchToFinalMs`                           | For a switch made mid-turn: time from the switch to its final.                                                                                                                                                              |
-| `providerBacklogBytes`                      | Audio buffered toward Deepgram when the final arrived (should be ~0).                                                                                                                                                       |
+| Field                                                       | Meaning                                                                                                                                                                                                                                          |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `speechEndedAt`                                             | Wall clock when the last word actually ended: arrival of the audio frame containing Deepgram's last-word end time, minus the rest of that frame.                                                                                                 |
+| `finalAt`, `endpointingMs`                                  | When the final arrived, and `finalAt − speechEndedAt`.                                                                                                                                                                                           |
+| `via`                                                       | What ended the turn: `speech_final` (endpointing), `utterance_end` (fallback) or `finalize` (a speaker switch).                                                                                                                                  |
+| `firstInterimAt`, `providerStartAt`, `firstWordToInterimMs` | The first interim of the turn, when the audio at Deepgram's first-word time arrived, and the gap between them. **This is the primary speech-start measure.** The rep-cancel timer starts at the first interim, so this shows how late it starts. |
+| `onsetAt`, `onsetToInterimMs`                               | Secondary: the first frame above −40 dBFS since the last turn boundary (a speaker switch or a final), or after ≥300 ms below −45 dBFS.                                                                                                           |
+| `endedBy`                                                   | `endpointing` (`speech_final` / `utterance_end`), `key_press` (Deepgram's answer to the `Finalize` a switch sends) or `other` (the stream closed on pause).                                                                                      |
+| `switchToFinalMs`                                           | For a switch made mid-turn: time from the switch to its final.                                                                                                                                                                                   |
+| `providerBacklogBytes`                                      | Audio buffered toward Deepgram when the final arrived (should be ~0).                                                                                                                                                                            |
 
 **Live end-to-end latency** = `suggestions.client_rendered_at −
 speechEndedAt`, joined on `utteranceId`. It covers endpointing, the server,
 Groq and rendering. It doesn't include network time from the browser to the
 server, which is negligible on localhost.
+
+**Every summary reports two buckets separately**: turns ended by endpointing
+and turns ended by a key press. A key-press turn's latency partly measures when
+the key was pressed, so the two must not be mixed. Print a summary with:
+
+```sh
+pnpm --filter @cue/realtime live:summary -- --since 2026-12-06T21:00   # or --session <id prefix>
+```
+
+It reads the measurements file and the matching suggestion timestamps from the
+local database, and prints numbers only (no transcript or suggestion text).
 
 The two clocks are the same machine's (browser and server both on
 localhost), but `client_rendered_at` comes from the browser, so treat
@@ -149,8 +162,35 @@ Script (role → line):
    that." (pause)
 8. **P**, Prospect: "Okay, send me a proposal." (pause)
 
+### Smoke-test findings (2026-12-06)
+
+**Caveat: one voice (the developer's), one room, one headset, 22 turns over
+two sessions of the script above.** A smoke test, not a result. Deepgram
+nova-3, 300 ms endpointing, Chrome, localhost, no Groq.
+
+| Question                                         | Finding                                                                                                                                                                                               |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| (a) Does Deepgram mark its answer to `Finalize`? | Yes. All 12 key-press turns came back marked `from_finalize`. A mid-turn switch produced its final in a **median of 54 ms** (42–81 ms, n=11).                                                         |
+| (b) First word to first interim                  | **Median ~0.8 s** (0.24–1.26 s, n=20). Real speech starts about 0.1–0.25 s before the first word, so the rep-cancel timer starts about **1 s** after the rep starts talking, not ~0.3 s as estimated. |
+| (c) Wrong role                                   | **None.** Every turn, including both mid-sentence switches, was saved under the role active when it was spoken.                                                                                       |
+
+Two other findings:
+
+- **The role key usually ended the turn.** 12 of 22 turns ended with a key
+  press before endpointing fired, even after a short pause. On the 10 turns
+  that endpointing ended, speech end to final was p50 638 ms (234–1,593 ms).
+  This is why summaries report the two buckets separately.
+- **The silence-only onset went stale.** Between close turns the level never
+  stayed below −45 dBFS for 300 ms (browser noise suppression and auto gain,
+  plus how close the turns were), so 7 onsets were 3–116 s old. The onset now
+  re-arms at every turn boundary, and Deepgram's first-word time is the
+  primary speech-start measure.
+
 ## Measurement sessions (with Groq)
 
-Three sessions of about 5 minutes over two days, each started only after an
-explicit go. Each one costs about 15k Groq tokens at the cap. Results are
+Three sessions of about 5 minutes, in one sitting, started only after an
+explicit go. Each one costs about 15k Groq tokens at the cap (45k for all
+three, from the shared 200k daily limit). Switch roles naturally, but end
+about half of your turns with a real pause (about 1 s of silence before you
+press the key), so that both buckets have enough turns. Results are
 written up in [latency.md](latency.md), labelled as the developer's own voice.
